@@ -3,116 +3,61 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application
-        android:name=".App"
+        android:name=".AdbxApplication"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.ADB_X"
+        android:theme="@style/Theme.AdbxCoui"
         tools:targetApi="36">
 
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:configChanges="orientation|screenSize">
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".PairingActivity"
-            android:exported="false"
-            android:label="@string/section_pairing_code"
-            android:parentActivityName=".MainActivity"
-            android:configChanges="orientation|screenSize" />
+        <!--
+            外部自动化（MacroDroid / Tasker / adb am broadcast）兜底接收器。
+            当 LSPosed system_server Hook 未启用时，由 App 侧通过 Root 执行广播控制；
+            当 LSPosed system_server Hook 正常运行时，由 system_server 直接处理并通过防重机制避免双执行。
+        -->
+        <receiver
+            android:name=".automation.AdbControlReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="top.cbug.adbx.action.ENABLE_WIRELESS_ADB" />
+                <action android:name="top.cbug.adbx.action.DISABLE_WIRELESS_ADB" />
+                <action android:name="top.cbug.adbx.action.TOGGLE_WIRELESS_ADB" />
+                <action android:name="top.cbug.adbx.action.SET_WIRELESS_ADB" />
+                <action android:name="top.cbug.adbx.action.SET_KEEP_ALIVE" />
+                <action android:name="top.cbug.adbx.action.ENABLE_FIXED_TCP" />
+                <action android:name="top.cbug.adbx.action.DISABLE_FIXED_TCP" />
+            </intent-filter>
+        </receiver>
 
-        <activity
-            android:name=".ui.WifiSettingsActivity"
-            android:exported="false"
-            android:label="@string/wifi_settings_title"
-            android:parentActivityName=".MainActivity"
-            android:configChanges="orientation|screenSize" />
-
-       <receiver
-           android:name=".PairingReceiver"
-           android:exported="false">
-           <intent-filter>
-               <action android:name="android.debug.WIRELESS_DEBUG_ENABLE_DISCOVER_ACTION" />
-           </intent-filter>
-       </receiver>
-
-       <receiver
-           android:name=".BootReceiver"
-           android:exported="true">
-           <intent-filter>
-               <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
-           </intent-filter>
-       </receiver>
-
-       <!-- Triggered by the system on every Wi-Fi state change. Uses
-            goAsync() for up to 10 s of background execution — no
-            foreground service required. The companion action
-            WIFI_EVAL lets MainActivity invoke the same evaluate()
-            path on resume so the cold-start case is handled. -->
-       <receiver
-           android:name=".WifiStateReceiver"
-           android:exported="true">
-           <intent-filter>
-               <action android:name="android.net.wifi.STATE_CHANGE" />
-               <action android:name="top.cbug.adbx.action.WIFI_EVAL" />
-           </intent-filter>
-       </receiver>
-
-       <!-- Wired-tab USB auto-toggle.
-            USB_DEVICE_ATTACHED/DETACHED are on Android's manifest-broadcast
-            exemption list but only fire when the phone acts as USB HOST (OTG).
-            The phone-as-DEVICE (plugged into a PC) connect signal comes from
-            ACTION_POWER_CONNECTED / ACTION_USB_STATE, which must be registered
-            dynamically — TrustedWifiService does that while it is alive.
-            The internal actions are sent by the service and by the UI. -->
-       <receiver
-           android:name=".UsbStateReceiver"
-           android:exported="false">
-           <intent-filter>
-               <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
-               <action android:name="android.hardware.usb.action.USB_DEVICE_DETACHED" />
-               <action android:name="top.cbug.adbx.action.USB_EVAL" />
-               <action android:name="top.cbug.adbx.action.USB_CONNECTED" />
-               <action android:name="top.cbug.adbx.action.USB_DISCONNECTED" />
-           </intent-filter>
-       </receiver>
-
-       <!-- Persistent auto-toggle daemon. Started by BootReceiver /
-            WifiStateReceiver so the process stays alive after the
-            user closes the UI — necessary for the auto-toggle to
-            keep firing on WiFi state changes when the app is not
-            in foreground. -->
-       <service
-           android:name=".TrustedWifiService"
-           android:exported="false"
-           android:foregroundServiceType="specialUse">
-           <!-- specialUse rather than dataSync: Android 15 caps dataSync
-                foreground services at 6 hours per day, which would
-                silently kill the auto-toggle daemon on long uptimes. -->
-           <property
-               android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-               android:value="Keeps the trusted-Wi-Fi ADB auto-toggle listening for network changes while the app UI is closed" />
-       </service>
+        <!-- 系统快捷设置磁贴：下拉通知栏一键开关无线调试 -->
+        <service
+            android:name=".automation.WirelessAdbTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_adb"
+            android:label="@string/tile_wireless_adb"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <meta-data
             android:name="xposedmodule"
