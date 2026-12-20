@@ -1,6 +1,5 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ADB_X</string>
-    <string name="xposed_description">无线调试锁屏防关闭、自定义延迟关闭与广播自动化控制模块</string>
+    <string name="app_name">ADB Tool</string>
     <string name="tile_wireless_adb">无线调试</string>
 </resources>

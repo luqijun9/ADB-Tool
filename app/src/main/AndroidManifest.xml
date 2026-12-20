@@ -8,6 +8,12 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
 
+    <!-- 仅同签名 ADB Tool 自身可发送内部配置/清日志/控制广播，防止第三方应用篡改模块配置 -->
+    <permission
+        android:name="top.cbug.adbx.permission.INTERNAL_CMD"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="top.cbug.adbx.permission.INTERNAL_CMD" />
+
     <application
         android:name=".AdbxApplication"
         android:allowBackup="false"
@@ -17,6 +23,11 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AdbxCoui"
         tools:targetApi="36">
+
+        <!-- 编译期系统 Hook 指纹：供 LSPosed API 102 onHotReloading() 判断是否需要热重载 -->
+        <meta-data
+            android:name="top.cbug.adbx.hook_fingerprint"
+            android:value="${hookFingerprint}" />
 
         <activity
             android:name=".MainActivity"
@@ -29,9 +40,11 @@
         </activity>
 
         <!--
-            外部自动化（MacroDroid / Tasker / adb am broadcast）兜底接收器。
-            当 LSPosed system_server Hook 未启用时，由 App 侧通过 Root 执行广播控制；
-            当 LSPosed system_server Hook 正常运行时，由 system_server 直接处理并通过防重机制避免双执行。
+            外部自动化（MacroDroid / Tasker / adb am broadcast）显式广播兜底接收器。
+            - 常规无线调试开关与锁屏策略推荐直接发给包名 `android`（或留空），由 system_server 原生接收器
+              直接执行，完全不需要 ADB Tool 在后台运行；
+            - 固定 TCP 端口切换（需要 Root 重启 adbd）或未激活 LSPosed 时的兜底，通过显式发给
+              `top.cbug.adbx` 由本 Receiver 在后台协程执行。
         -->
         <receiver
             android:name=".automation.AdbControlReceiver"
@@ -58,18 +71,5 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
-
-        <meta-data
-            android:name="xposedmodule"
-            android:value="true" />
-        <meta-data
-            android:name="xposeddescription"
-            android:value="@string/xposed_description" />
-        <meta-data
-            android:name="xposedminversion"
-            android:value="82" />
-        <meta-data
-            android:name="xposedscope"
-            android:resource="@array/xposed_scope" />
     </application>
 </manifest>

@@ -95,7 +95,7 @@ fun LogsTab(
                         text = if (hookAlive) {
                             "暂无拦截或自动化事件。\n锁屏后若系统或 Wi-Fi 波动试图关闭无线调试，或外部发送广播时，会在这里实时显示调用方包名与处理结果。"
                         } else {
-                            "Hook 尚未在本次开机激活。\n请在 LSPosed 管理器启用 ADB_X、仅勾选「系统框架 (android)」并重启手机，之后即可记录所有关闭无线调试的来源。"
+                            "Hook 尚未在本次开机激活。\n请在 LSPosed 管理器启用 ADB Tool（API 102 静态作用域 system）并重启手机，之后即可记录所有关闭无线调试的来源。"
                         },
                         fontSize = 14.sp,
                         color = COUITheme.colorScheme.labelSecondary,
@@ -118,6 +118,8 @@ fun LogsTab(
                     GuardEvent.ACTION_BROADCAST_EXEC -> "广播执行" to Color(0xFF0284C7)
                     GuardEvent.ACTION_BROADCAST_DENIED -> "广播拒绝" to Color(0xFFDC2626)
                     GuardEvent.ACTION_ALLOWED -> "放行关闭" to Color(0xFF6B7280)
+                    GuardEvent.ACTION_HOT_RELOADED -> "热重载生效" to Color(0xFF059669)
+                    GuardEvent.ACTION_HOT_RELOAD_SKIPPED -> "跳过热重载" to Color(0xFF64748B)
                     else -> e.action to Color(0xFF4B5563)
                 }
                 Card(

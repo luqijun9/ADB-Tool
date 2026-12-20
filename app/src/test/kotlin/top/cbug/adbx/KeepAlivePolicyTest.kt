@@ -158,4 +158,19 @@ class KeepAlivePolicyTest {
         assertEquals(false, KeepAlivePolicy.parseFlexibleBoolean("false"))
         assertNull(KeepAlivePolicy.parseFlexibleBoolean("maybe"))
     }
+
+    @Test
+    fun selectiveHotReloadFingerprintDecision() {
+        // 指纹完全一致（仅改 UI / 资源）：跳过热重载
+        assertFalse(KeepAlivePolicy.shouldHotReloadForFingerprint("a1b2c3d4e5f60708", "a1b2c3d4e5f60708"))
+        assertFalse(KeepAlivePolicy.shouldHotReloadForFingerprint("  a1b2c3d4  ", "a1b2c3d4"))
+
+        // 指纹发生变化（修改了 xposed/ 或 core/ 或 META-INF/xposed/）：放行热重载
+        assertTrue(KeepAlivePolicy.shouldHotReloadForFingerprint("a1b2c3d4e5f60708", "1122334455667788"))
+
+        // 任一指纹缺失/读取失败：兜底放行热重载，绝不漏掉系统 Hook 更新
+        assertTrue(KeepAlivePolicy.shouldHotReloadForFingerprint(null, "a1b2c3d4"))
+        assertTrue(KeepAlivePolicy.shouldHotReloadForFingerprint("a1b2c3d4", null))
+        assertTrue(KeepAlivePolicy.shouldHotReloadForFingerprint("a1b2c3d4", ""))
+    }
 }

@@ -9,6 +9,9 @@ package top.cbug.adbx.core
 data class HookStateSnapshot(
     val bootId: String = "",
     val updatedAtEpochMs: Long = 0L,
+    val apiVersion: Int = 0,
+    val hookFingerprint: String = "",
+    val hotReloadCount: Int = 0,
     val adbServiceHooked: Boolean = false,
     val wifiReceiverHooked: Boolean = false,
     val settingsProviderHooked: Boolean = false,
@@ -31,6 +34,9 @@ data class HookStateSnapshot(
         val lines = listOf(
             "bootId=${Codec.escape(bootId)}",
             "updatedAt=$updatedAtEpochMs",
+            "apiVer=$apiVersion",
+            "fp=${Codec.escape(hookFingerprint)}",
+            "hotReload=$hotReloadCount",
             "adbSvc=${if (adbServiceHooked) 1 else 0}",
             "wifiRcv=${if (wifiReceiverHooked) 1 else 0}",
             "settingsProv=${if (settingsProviderHooked) 1 else 0}",
@@ -50,6 +56,9 @@ data class HookStateSnapshot(
             return HookStateSnapshot(
                 bootId = Codec.unescape(m["bootId"].orEmpty()),
                 updatedAtEpochMs = m["updatedAt"]?.toLongOrNull() ?: 0L,
+                apiVersion = m["apiVer"]?.toIntOrNull() ?: 0,
+                hookFingerprint = Codec.unescape(m["fp"].orEmpty()),
+                hotReloadCount = m["hotReload"]?.toIntOrNull() ?: 0,
                 adbServiceHooked = m["adbSvc"] == "1",
                 wifiReceiverHooked = m["wifiRcv"] == "1",
                 settingsProviderHooked = m["settingsProv"] == "1",
@@ -63,7 +72,7 @@ data class HookStateSnapshot(
 }
 
 /**
- * 拦截/放行/定时关闭/广播控制的结构化审计事件。
+ * 拦截/放行/定时关闭/热重载/广播控制的结构化审计事件。
  */
 data class GuardEvent(
     val timestampMs: Long,
@@ -92,6 +101,8 @@ data class GuardEvent(
         const val ACTION_BROADCAST_EXEC = "BROADCAST_EXEC"
         const val ACTION_BROADCAST_DENIED = "BROADCAST_DENIED"
         const val ACTION_HOOK_READY = "HOOK_READY"
+        const val ACTION_HOT_RELOADED = "HOT_RELOADED"
+        const val ACTION_HOT_RELOAD_SKIPPED = "HOT_RELOAD_SKIPPED"
 
         fun encodeList(events: List<GuardEvent>): String =
             Codec.encodeBase64Url(events.takeLast(MAX_EVENTS).joinToString("\n") { it.encodeLine() })

@@ -43,6 +43,9 @@ class AdbxCodecAndInspectorTest {
         val snap = HookStateSnapshot(
             bootId = "boot-uuid-1",
             updatedAtEpochMs = 123456L,
+            apiVersion = 102,
+            hookFingerprint = "0123456789abcdef",
+            hotReloadCount = 3,
             adbServiceHooked = true,
             wifiReceiverHooked = true,
             settingsProviderHooked = true,
@@ -53,6 +56,9 @@ class AdbxCodecAndInspectorTest {
         )
         val restored = HookStateSnapshot.decode(snap.encode())
         assertEquals(snap, restored)
+        assertEquals(102, restored.apiVersion)
+        assertEquals("0123456789abcdef", restored.hookFingerprint)
+        assertEquals(3, restored.hotReloadCount)
         assertTrue(restored.isAliveForBoot("boot-uuid-1"))
         assertFalse(restored.isAliveForBoot("boot-uuid-2"))
         assertFalse(restored.isAliveForBoot(""))

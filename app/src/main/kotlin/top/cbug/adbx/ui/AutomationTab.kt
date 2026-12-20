@@ -61,14 +61,16 @@ fun AutomationTab(
     val scope = rememberCoroutineScope()
     var showTokenDialog by remember { mutableStateOf(false) }
 
-    val docs = remember {
+        val docs = remember(liveState.hookAlive, config.fixedTcpPort) {
+        val tlsTargetPkg = if (liveState.hookAlive) AdbxContract.SYSTEM_PACKAGE else AdbxContract.PACKAGE_NAME
         listOf(
             BroadcastActionDoc(
                 title = "开启无线调试",
                 action = AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
-                extrasHint = "可选 extra：delay_minutes(Int) 覆盖本次锁屏延迟；token(String)",
+                extrasHint = "发给包名：android（零后台直达 system_server）｜可选 extra：delay_minutes(Int), token",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_ENABLE_WIRELESS_ADB).apply {
+                        setPackage(tlsTargetPkg)
                         if (cfg.broadcastToken.isNotBlank()) putExtra(AdbxContract.EXTRA_TOKEN, cfg.broadcastToken)
                     }
                 },
@@ -76,9 +78,10 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "关闭无线调试",
                 action = AdbxContract.ACTION_DISABLE_WIRELESS_ADB,
-                extrasHint = "始终放行关闭（不受锁屏防关闭拦截）；可选 extra：token(String)",
+                extrasHint = "发给包名：android（始终放行，不受锁屏防关闭拦截）｜可选 extra：token",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_DISABLE_WIRELESS_ADB).apply {
+                        setPackage(tlsTargetPkg)
                         if (cfg.broadcastToken.isNotBlank()) putExtra(AdbxContract.EXTRA_TOKEN, cfg.broadcastToken)
                     }
                 },
@@ -86,9 +89,10 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "切换无线调试开关",
                 action = AdbxContract.ACTION_TOGGLE_WIRELESS_ADB,
-                extrasHint = "当前开则关，当前关则开；可选 extra：token(String)",
+                extrasHint = "发给包名：android（零后台直达）｜当前开则关，当前关则开；可选 token",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_TOGGLE_WIRELESS_ADB).apply {
+                        setPackage(tlsTargetPkg)
                         if (cfg.broadcastToken.isNotBlank()) putExtra(AdbxContract.EXTRA_TOKEN, cfg.broadcastToken)
                     }
                 },
@@ -96,9 +100,10 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "统一设置开关（参数化）",
                 action = AdbxContract.ACTION_SET_WIRELESS_ADB,
-                extrasHint = "必填 extra：enabled=true/false（兼容 1/0/字符串）；可选 delay_minutes, token",
+                extrasHint = "发给包名：android｜必填 extra：enabled=true/false（兼容 1/0）；可选 delay_minutes, token",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_SET_WIRELESS_ADB).apply {
+                        setPackage(tlsTargetPkg)
                         putExtra(AdbxContract.EXTRA_ENABLED, true)
                         if (cfg.broadcastToken.isNotBlank()) putExtra(AdbxContract.EXTRA_TOKEN, cfg.broadcastToken)
                     }
@@ -107,9 +112,10 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "动态调整锁屏延迟策略",
                 action = AdbxContract.ACTION_SET_KEEP_ALIVE,
-                extrasHint = "extra：enabled(Boolean), delay_minutes(Int, <=0 表示永不自动关闭)",
+                extrasHint = "发给包名：android｜extra：enabled(Boolean), delay_minutes(Int, <=0 表示永不自动关闭)",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_SET_KEEP_ALIVE).apply {
+                        setPackage(tlsTargetPkg)
                         putExtra(AdbxContract.EXTRA_ENABLED, true)
                         putExtra(AdbxContract.EXTRA_DELAY_MINUTES, 30)
                         if (cfg.broadcastToken.isNotBlank()) putExtra(AdbxContract.EXTRA_TOKEN, cfg.broadcastToken)
@@ -119,7 +125,7 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "开启固定 TCP 端口",
                 action = AdbxContract.ACTION_ENABLE_FIXED_TCP,
-                extrasHint = "可选 extra：port(Int, 默认 ${config.fixedTcpPort})；需显式指定包名 ${AdbxContract.PACKAGE_NAME}",
+                extrasHint = "发给包名：${AdbxContract.PACKAGE_NAME}（显式拉起走 Root 重启 adbd）｜可选 port(Int, 默认 ${config.fixedTcpPort})",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_ENABLE_FIXED_TCP).apply {
                         setPackage(AdbxContract.PACKAGE_NAME)
@@ -131,7 +137,7 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "关闭固定 TCP 端口",
                 action = AdbxContract.ACTION_DISABLE_FIXED_TCP,
-                extrasHint = "切回原生 TLS 模式；需显式指定包名 ${AdbxContract.PACKAGE_NAME}",
+                extrasHint = "发给包名：${AdbxContract.PACKAGE_NAME}（显式拉起走 Root 切回 TLS 模式）｜可选 token",
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_DISABLE_FIXED_TCP).apply {
                         setPackage(AdbxContract.PACKAGE_NAME)
@@ -209,8 +215,9 @@ fun AutomationTab(
                     text = "1. 选择「连接性 / 设备动作 → 发送 Intent」\n" +
                         "2. 目标（Target）选择「广播（Broadcast）」\n" +
                         "3. 动作（Action）粘贴下方任意接口名\n" +
-                        "4. 包名（Package）建议填 ${AdbxContract.PACKAGE_NAME}（LSPosed 生效时可留空，固定 TCP 接口建议填写）\n" +
-                        "5. 如需按 Wi-Fi 或充电状态自动开关，直接在 MacroDroid 触发器配即可",
+                        "4. 包名（Package）：\n" +
+                        "   • 开关无线调试 / 调整延迟策略 → 填 android（或留空），直达 system_server，ADB Tool 彻底关闭/被冻结也能秒生效\n" +
+                        "   • 切换固定 TCP 端口（需 Root 重启 adbd）→ 填 ${AdbxContract.PACKAGE_NAME}，系统会按需显式拉起执行",
                     fontSize = 13.sp,
                     color = COUITheme.colorScheme.labelSecondary,
                 )

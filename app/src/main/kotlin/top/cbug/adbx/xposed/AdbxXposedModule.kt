@@ -1,0 +1,1247 @@
+package top.cbug.adbx.xposed
+
+import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.net.NetworkInfo
+import android.net.wifi.WifiManager
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface
+import java.lang.reflect.Method
+import java.util.concurrent.CopyOnWriteArrayList
+import top.cbug.adbx.BuildConfig
+import top.cbug.adbx.core.AdbxConfig
+import top.cbug.adbx.core.AdbxContract
+import top.cbug.adbx.core.BootId
+import top.cbug.adbx.core.ClosePolicy
+import top.cbug.adbx.core.GuardEvent
+import top.cbug.adbx.core.HookStateSnapshot
+import top.cbug.adbx.core.KeepAlivePolicy
+
+/**
+ * ADB Tool 系统级模块入口（基于 Modern Xposed API 102，运行在 system_server 内）。
+ *
+ * 核心能力：
+ * 1. 选择性热重载（onHotReloading / onHotReloaded）：
+ *    比对 BuildConfig.HOOK_FINGERPRINT 与新安装 APK 的 meta-data 指纹，
+ *    仅在 xposed/、core/ 或 META-INF/xposed/ 发生变化时才热重载，改 UI 重装自动跳过，
+ *    彻底避免 system_server 匿名 Dex 内存累积；热重载时原子替换活跃 Hook 并卸载废弃句柄。
+ * 2. 双层无线调试防关闭与 Doze 安全延迟关闭：
+ *    - AdbDebuggingManager$AdbDebuggingHandler$1.onReceive：处理锁屏 Wi-Fi 休眠断连与 BSSID 漫游；
+ *    - SettingsProvider.mutateGlobalSetting：拦截系统内全部写入 adb_wifi_enabled=0 的来源；
+ *    - AlarmManager.ELAPSED_REALTIME_WAKEUP：锁屏后精准延迟关闭，亮屏取消。
+ * 3. 零后台自动化广播控制：
+ *    - 在 system_server 原生注册外部广播接收器，MacroDroid 发给包名 `android`（或留空）即可
+ *      在 ADB Tool 未启动/被 ColorOS 冻结时 <1ms 完成开关；
+ *    - 同时注册 signature 权限保护的内部广播接收器，供 ADB Tool 界面零 Root 同步配置与控制。
+ */
+@SuppressLint("PrivateApi")
+class AdbxXposedModule : XposedModule() {
+
+    override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        synchronized(LOCK) {
+            sModuleInstance = this
+            sProcessName = param.processName
+            sIsSystemServer = param.isSystemServer
+        }
+        logInfo("Modern API ${safeApiVersion()} loaded in ${param.processName} (isSystemServer=${param.isSystemServer})")
+    }
+
+    override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
+        synchronized(LOCK) {
+            sModuleInstance = this
+            sIsSystemServer = true
+            initAndInstall(
+                systemCl = param.classLoader,
+                settingsCl = null,
+                isHotReload = false,
+            )
+        }
+    }
+
+    override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        val pkg = param.packageName
+        synchronized(LOCK) {
+            sModuleInstance = this
+            when (pkg) {
+                "android", "system" -> {
+                    sIsSystemServer = true
+                    initAndInstall(
+                        systemCl = param.classLoader,
+                        settingsCl = null,
+                        isHotReload = false,
+                    )
+                }
+                "com.android.providers.settings" -> {
+                    sIsSystemServer = true
+                    sSettingsClassLoader = param.classLoader
+                    installSettingsProviderHooks(param.classLoader)
+                }
+            }
+        }
+    }
+
+    /**
+     * 热重载准备阶段（运行在旧代实例中）。
+     *
+     * ① 解决场景：开启 autoHotReload=true 后，每次覆盖安装都会把新 APK Dex 映射进 system_server。
+     * ② 判定边界：读取刚安装完成 APK 的 `top.cbug.adbx.hook_fingerprint`，与当前运行代
+     *    `BuildConfig.HOOK_FINGERPRINT` 比对。若一致说明本次仅改了 UI/资源，直接返回 false 跳过。
+     * ③ 兜底策略：若读取指纹异常或不一致，放行热重载：先安全停止旧线程与旧监听器，
+     *    再将跨 ClassLoader 安全的纯标准类型状态快照交由框架传递给新代。
+     */
+    override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
+        synchronized(LOCK) {
+            if (!isInSystemServerProcess()) {
+                logInfo("skip hot reload in non-system process: $sProcessName")
+                return false
+            }
+
+            val installedFp = readInstalledHookFingerprint()
+            if (!KeepAlivePolicy.shouldHotReloadForFingerprint(HOOK_FINGERPRINT, installedFp)) {
+                logInfo("跳过热重载：系统 Hook 指纹未变更 (fp=$HOOK_FINGERPRINT)")
+                recordEvent(
+                    action = GuardEvent.ACTION_HOT_RELOAD_SKIPPED,
+                    caller = "system_server",
+                    detail = "仅 UI/资源更新，跳过热重载 (fp=$HOOK_FINGERPRINT)",
+                )
+                return false
+            }
+
+            logInfo("开始热重载：$HOOK_FINGERPRINT -> $installedFp (count=$sHotReloadCount)")
+            stopActiveResourcesForHotReload()
+
+            val state = HashMap<String, Any?>()
+            state[STATE_CONTEXT] = sSystemContext
+            state[STATE_SYSTEM_CL] = sSystemClassLoader
+            state[STATE_SETTINGS_CL] = sSettingsClassLoader
+            state[STATE_ADB_SERVICE] = sAdbServiceInstance
+            state[STATE_HOT_RELOAD_COUNT] = sHotReloadCount
+            state[STATE_LIVE_TLS_PORT] = sStateSnapshot.liveTlsPort
+            state[STATE_DEADLINE_ELAPSED] = sScreenOffDeadlineElapsedMs ?: 0L
+            state[STATE_DEADLINE_EPOCH] = sStateSnapshot.screenOffDeadlineEpochMs
+            state[STATE_CONFIG_B64] = sCurrentConfig.encode()
+            state[STATE_EVENTS_B64] = GuardEvent.encodeList(sEventBuffer.toList())
+            param.setSavedInstanceState(state)
+
+            clearInMemoryStateForHotReload()
+            return true
+        }
+    }
+
+    /**
+     * 热重载完成阶段（运行在新代实例中）。
+     * 恢复上一代运行上下文与定时截止状态，原子重挂全部 Hook 并清理废弃旧句柄。
+     */
+    override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
+        synchronized(LOCK) {
+            sModuleInstance = this
+            sProcessName = param.processName
+            sIsSystemServer = param.isSystemServer
+
+            restoreStateFromHotReload(param.savedInstanceState)
+            sHotReloadCount += 1
+
+            val resolvedSystemCl = resolveClassLoader(
+                oldHandles = param.oldHookHandles,
+                targetPrefix = "com.android.server.adb.",
+                fallback = sSystemClassLoader,
+            )
+            val resolvedSettingsCl = resolveClassLoader(
+                oldHandles = param.oldHookHandles,
+                targetPrefix = "com.android.providers.settings.",
+                fallback = sSettingsClassLoader,
+            )
+
+            sInstalled = false
+            sSettingsHooked = false
+            sMountedHookIds.clear()
+
+            initAndInstall(
+                systemCl = resolvedSystemCl,
+                settingsCl = resolvedSettingsCl,
+                isHotReload = true,
+            )
+
+            val unhooked = unhookStaleHandles(param.oldHookHandles, sMountedHookIds)
+            val unhookNote = if (unhooked.isEmpty()) "" else "，卸载残留=${unhooked.size}"
+            recordEvent(
+                action = GuardEvent.ACTION_HOT_RELOADED,
+                caller = "system_server",
+                detail = "API ${safeApiVersion()} 热重载完成（第${sHotReloadCount}次，fp=$HOOK_FINGERPRINT$unhookNote）",
+            )
+            logInfo("Hot reload #$sHotReloadCount done (fp=$HOOK_FINGERPRINT, unhooked=$unhooked)")
+        }
+    }
+
+    private fun initAndInstall(
+        systemCl: ClassLoader?,
+        settingsCl: ClassLoader?,
+        isHotReload: Boolean,
+    ) {
+        if (!sInstalled) {
+            sInstalled = true
+            startModuleWorkerThread(isHotReload)
+        }
+
+        if (systemCl != null) {
+            sSystemClassLoader = systemCl
+            installAndroidHooks(systemCl)
+            if (settingsCl == null) {
+                installSettingsProviderHooks(systemCl)
+            }
+        }
+        if (settingsCl != null) {
+            sSettingsClassLoader = settingsCl
+            installSettingsProviderHooks(settingsCl)
+        }
+    }
+
+    private fun startModuleWorkerThread(isHotReload: Boolean) {
+        if (sHandlerThread?.isAlive == true && sHandler != null) return
+        val thread = HandlerThread("ADBToolGuard")
+        // system_server 默认未捕获异常会直接触发整机软重启，模块专用线程必须吞掉异常只降级保活
+        thread.uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, e ->
+            runCatching { Log.e(AdbxContract.TAG, "ADBToolGuard thread uncaught exception", e) }
+        }
+        thread.start()
+        sHandlerThread = thread
+        val handler = Handler(thread.looper)
+        sHandler = handler
+        val delayMs = if (isHotReload) 150L else 6_000L
+        handler.postDelayed({ bindSystemContextWithRetry(attempt = 0) }, delayMs)
+    }
+
+    private fun installAndroidHooks(cl: ClassLoader) {
+        // 1. AdbService.systemReady() & broadcastPortInfo(int)
+        val adbServiceClass = findClassOrNull("com.android.server.adb.AdbService", cl)
+        if (adbServiceClass != null) {
+            findDeclaredMethod(adbServiceClass, "systemReady")?.let { method ->
+                runCatching {
+                    hook(method)
+                        .setId(HOOK_ID_ADB_SYSTEM_READY)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val ret = chain.proceed()
+                            val svc = chain.thisObject
+                            sAdbServiceInstance = svc
+                            val ctx = runCatching { getFieldValue(svc, "mContext") as? Context }.getOrNull()
+                            if (ctx != null) {
+                                sHandler?.post { bindSystemContext(ctx) }
+                            }
+                            updateState { it.copy(adbServiceHooked = true) }
+                            recordEvent(
+                                action = GuardEvent.ACTION_HOOK_READY,
+                                caller = "system_server",
+                                detail = "AdbService.systemReady 已挂载 (API ${safeApiVersion()})",
+                            )
+                            ret
+                        }
+                    sMountedHookIds.add(HOOK_ID_ADB_SYSTEM_READY)
+                    updateState { it.copy(adbServiceHooked = true) }
+                }.onFailure { logErr("Hook AdbService.systemReady failed", it) }
+            }
+
+            findDeclaredMethod(adbServiceClass, "broadcastPortInfo", Int::class.javaPrimitiveType!!)?.let { method ->
+                runCatching {
+                    hook(method)
+                        .setId(HOOK_ID_ADB_PORT_INFO)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val ret = chain.proceed()
+                            val port = (chain.args.getOrNull(0) as? Int) ?: 0
+                            val normalized = if (port in 1024..65535) port else 0
+                            updateState { it.copy(liveTlsPort = normalized) }
+                            ret
+                        }
+                    sMountedHookIds.add(HOOK_ID_ADB_PORT_INFO)
+                }.onFailure { logErr("Hook AdbService.broadcastPortInfo failed", it) }
+            }
+        }
+
+        // 2. AdbDebuggingManager$AdbDebuggingHandler$1.onReceive(Context, Intent)
+        val wifiReceiverClass = findClassOrNull(
+            "com.android.server.adb.AdbDebuggingManager\$AdbDebuggingHandler\$1",
+            cl,
+        )
+        if (wifiReceiverClass != null) {
+            findDeclaredMethod(
+                wifiReceiverClass,
+                "onReceive",
+                Context::class.java,
+                Intent::class.java,
+            )?.let { method ->
+                runCatching {
+                    hook(method)
+                        .setId(HOOK_ID_WIFI_RECEIVER)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            if (shouldInterceptAdbWifiReceiver(chain.thisObject, chain.args)) {
+                                return@intercept null
+                            }
+                            chain.proceed()
+                        }
+                    sMountedHookIds.add(HOOK_ID_WIFI_RECEIVER)
+                    updateState { it.copy(wifiReceiverHooked = true) }
+                }.onFailure { logErr("Hook AdbDebuggingHandler$1.onReceive failed", it) }
+            }
+        }
+    }
+
+    /**
+     * Hook SettingsProvider.mutateGlobalSetting(...) 的全部重载。
+     * 拦截系统与 OEM 省电安全服务对 Settings.Global.adb_wifi_enabled 的写 0 操作。
+     */
+    private fun installSettingsProviderHooks(cl: ClassLoader) {
+        if (sSettingsHooked) return
+        val providerClass = findClassOrNull("com.android.providers.settings.SettingsProvider", cl) ?: return
+        val methods = providerClass.declaredMethods.filter { it.name == "mutateGlobalSetting" }
+        if (methods.isEmpty()) return
+
+        var hookedCount = 0
+        for (method in methods) {
+            val hookId = "${HOOK_ID_SETTINGS_MUTATE_PREFIX}${method.parameterCount}"
+            runCatching {
+                hook(method)
+                    .setId(hookId)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        if (shouldInterceptGlobalSettingWrite(chain.thisObject, chain.args)) {
+                            return@intercept false
+                        }
+                        chain.proceed()
+                    }
+                sMountedHookIds.add(hookId)
+                hookedCount += 1
+            }.onFailure { logErr("Hook $hookId failed", it) }
+        }
+        if (hookedCount > 0) {
+            sSettingsHooked = true
+            sSettingsClassLoader = cl
+            updateState { it.copy(settingsProviderHooked = true) }
+            logInfo("Hooked SettingsProvider.mutateGlobalSetting ($hookedCount overloads)")
+        }
+    }
+
+    /**
+     * 评估 AdbDebuggingManager$AdbDebuggingHandler$1.onReceive 是否需要拦截。
+     * 返回 true 表示直接跳过原 onReceive（防止关闭无线调试）。
+     */
+    private fun shouldInterceptAdbWifiReceiver(receiverObj: Any?, args: List<Any?>): Boolean {
+        val ctx = (args.getOrNull(0) as? Context) ?: sSystemContext ?: return false
+        val intent = (args.getOrNull(1) as? Intent) ?: return false
+        if (sSystemContext == null) sHandler?.post { bindSystemContext(ctx) }
+
+        if (!isWirelessAdbEnabled(ctx)) return false
+        val cfg = sCurrentConfig
+        if (!cfg.guardEnabled) return false
+
+        val action = intent.action ?: return false
+        val screenOn = isScreenInteractive(ctx)
+        val decision = KeepAlivePolicy.evaluateDisable(
+            config = cfg,
+            req = KeepAlivePolicy.DisableRequest(
+                callerPackage = "android",
+                callingUid = 1000,
+                isScreenInteractive = screenOn,
+                internalBypass = false,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+                screenOffDeadlineElapsedMs = sScreenOffDeadlineElapsedMs,
+                sourceReason = "AdbDebuggingManager:$action",
+            ),
+        )
+        if (decision != KeepAlivePolicy.DisableDecision.BLOCK_KEEP_ALIVE) {
+            return false
+        }
+
+        if (action == WifiManager.WIFI_STATE_CHANGED_ACTION) {
+            val wifiState = intent.getIntExtra(
+                WifiManager.EXTRA_WIFI_STATE,
+                WifiManager.WIFI_STATE_DISABLED,
+            )
+            if (wifiState == WifiManager.WIFI_STATE_DISABLED) {
+                if (screenOn && cfg.allowManualCloseWhenScreenOn) return false
+                recordEvent(
+                    action = GuardEvent.ACTION_BLOCKED,
+                    caller = "AdbDebuggingManager",
+                    detail = "拦截 Wi-Fi 关闭触发的无线调试关闭",
+                )
+                return true
+            }
+            return false
+        }
+
+        if (action == WifiManager.NETWORK_STATE_CHANGED_ACTION) {
+            @Suppress("DEPRECATION")
+            val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
+            @Suppress("DEPRECATION")
+            val connected = netInfo != null && netInfo.isConnected
+            if (!connected) {
+                recordEvent(
+                    action = GuardEvent.ACTION_BLOCKED,
+                    caller = "AdbDebuggingManager",
+                    detail = "拦截 Wi-Fi 休眠/断连触发的无线调试关闭",
+                )
+                return true
+            }
+
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val wifiInfo = wm?.connectionInfo
+            val newBssid = wifiInfo?.bssid
+            if (wifiInfo == null || wifiInfo.networkId == -1 || newBssid.isNullOrBlank()) {
+                recordEvent(
+                    action = GuardEvent.ACTION_BLOCKED,
+                    caller = "AdbDebuggingManager",
+                    detail = "拦截 Wi-Fi BSSID 暂时为空引发的无线调试关闭",
+                )
+                return true
+            }
+
+            if (cfg.allowBssidRoam && receiverObj != null && tryUpdateAdbConnectionBssid(receiverObj, newBssid)) {
+                recordEvent(
+                    action = GuardEvent.ACTION_ROAM_KEPT,
+                    caller = "AdbDebuggingManager",
+                    detail = "Wi-Fi BSSID 漫游至 $newBssid，已同步保持不断连",
+                )
+                return false
+            }
+
+            recordEvent(
+                action = GuardEvent.ACTION_BLOCKED,
+                caller = "AdbDebuggingManager",
+                detail = "拦截 Wi-Fi BSSID 变化触发的无线调试关闭",
+            )
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 评估 SettingsProvider.mutateGlobalSetting 写入是否需要拦截。
+     * 返回 true 表示直接返回 false 阻断写入。
+     */
+    private fun shouldInterceptGlobalSettingWrite(providerObj: Any?, args: List<Any?>): Boolean {
+        val name = args.getOrNull(0) as? String ?: return false
+        if (name != "adb_wifi_enabled") return false
+
+        val providerCtx = runCatching {
+            providerObj?.javaClass?.getMethod("getContext")?.invoke(providerObj) as? Context
+        }.getOrNull()
+        val ctx = providerCtx ?: sSystemContext
+        if (ctx != null && sSystemContext == null) {
+            sHandler?.post { bindSystemContext(ctx) }
+        }
+
+        val value = args.getOrNull(1) as? String
+        val isDisabling = value == "0" || value == null
+        val callingUid = Binder.getCallingUid()
+        val callerPkg = resolveCallerPackage(providerObj, ctx, callingUid)
+        val screenOn = ctx?.let { isScreenInteractive(it) } ?: true
+
+        if (!isDisabling) {
+            if (value == "1" && ctx != null && !screenOn) {
+                sHandler?.post { armScreenOffTimerIfNeeded(ctx, reason = "锁屏下开启无线调试") }
+            }
+            return false
+        }
+
+        val bypass = sInternalBypass.get() == true
+        val decision = KeepAlivePolicy.evaluateDisable(
+            config = sCurrentConfig,
+            req = KeepAlivePolicy.DisableRequest(
+                callerPackage = callerPkg,
+                callingUid = callingUid,
+                isScreenInteractive = screenOn,
+                internalBypass = bypass,
+                nowElapsedMs = SystemClock.elapsedRealtime(),
+                screenOffDeadlineElapsedMs = sScreenOffDeadlineElapsedMs,
+                sourceReason = "SettingsProvider.mutateGlobalSetting",
+            ),
+        )
+
+        if (decision == KeepAlivePolicy.DisableDecision.BLOCK_KEEP_ALIVE) {
+            recordEvent(
+                action = GuardEvent.ACTION_BLOCKED,
+                caller = formatCaller(callerPkg, callingUid),
+                detail = "拦截写入 adb_wifi_enabled=$value",
+            )
+            return true
+        }
+
+        if (ctx != null) {
+            sHandler?.post { cancelScreenOffTimer(ctx, logIfCanceled = false) }
+        }
+        if (!bypass) {
+            recordEvent(
+                action = GuardEvent.ACTION_ALLOWED,
+                caller = formatCaller(callerPkg, callingUid),
+                detail = "放行关闭无线调试（亮屏手动或已超截止期）",
+            )
+        }
+        return false
+    }
+
+    private fun bindSystemContextWithRetry(attempt: Int) {
+        val ctx = sSystemContext ?: acquireSystemContext()
+        if (ctx == null) {
+            if (attempt < MAX_INIT_RETRY) {
+                sHandler?.postDelayed({ bindSystemContextWithRetry(attempt + 1) }, INIT_RETRY_DELAY_MS)
+            }
+            return
+        }
+        bindSystemContext(ctx)
+    }
+
+    private fun bindSystemContext(ctx: Context) {
+        synchronized(LOCK) {
+            val appCtx = ctx.applicationContext ?: ctx
+            sSystemContext = appCtx
+            if (sReceiversRegistered) return
+
+            reloadConfig(appCtx)
+            loadExistingEvents(appCtx)
+
+            // 1. 监听 Settings.Global.adbx_v2_config 变更
+            runCatching {
+                val obs = object : ContentObserver(sHandler) {
+                    override fun onChange(selfChange: Boolean) {
+                        reloadConfig(appCtx)
+                        reconcileTimerAfterConfigChange(appCtx)
+                    }
+                }
+                appCtx.contentResolver.registerContentObserver(
+                    Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_CONFIG),
+                    false,
+                    obs,
+                )
+                sConfigObserver = obs
+            }.onFailure { logErr("registerContentObserver failed", it) }
+
+            // 2. 内部签名权限广播接收器（仅同签名 ADB Tool 可发，免 Root 保存配置、心跳与清日志）
+            runCatching {
+                val internalFilter = IntentFilter().apply {
+                    addAction(AdbxContract.ACTION_INTERNAL_PING)
+                    addAction(AdbxContract.ACTION_INTERNAL_SAVE_CONFIG)
+                    addAction(AdbxContract.ACTION_INTERNAL_SET_WIRELESS)
+                    addAction(AdbxContract.ACTION_INTERNAL_CLEAR_LOGS)
+                    addAction(AdbxContract.ACTION_INTERNAL_RELOAD_CONFIG)
+                }
+                val rcv = createInternalReceiver()
+                registerReceiverCompat(
+                    ctx = appCtx,
+                    receiver = rcv,
+                    filter = internalFilter,
+                    permission = AdbxContract.PERMISSION_INTERNAL_CMD,
+                )
+                sInternalReceiver = rcv
+            }.onFailure { logErr("register internalReceiver failed", it) }
+
+            // 3. 系统生命周期广播（锁屏/亮屏 + 延迟关闭闹钟）
+            runCatching {
+                val lifecycleFilter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM)
+                }
+                val rcv = createLifecycleReceiver()
+                registerReceiverCompat(
+                    ctx = appCtx,
+                    receiver = rcv,
+                    filter = lifecycleFilter,
+                    permission = null,
+                )
+                sLifecycleReceiver = rcv
+            }.onFailure { logErr("register lifecycleReceiver failed", it) }
+
+            // 4. 对外自动化广播接收器（MacroDroid / Tasker 发给 `android` 或留空包名，零后台直达 system_server）
+            runCatching {
+                val extFilter = IntentFilter().apply {
+                    addAction(AdbxContract.ACTION_ENABLE_WIRELESS_ADB)
+                    addAction(AdbxContract.ACTION_DISABLE_WIRELESS_ADB)
+                    addAction(AdbxContract.ACTION_TOGGLE_WIRELESS_ADB)
+                    addAction(AdbxContract.ACTION_SET_WIRELESS_ADB)
+                    addAction(AdbxContract.ACTION_SET_KEEP_ALIVE)
+                }
+                val rcv = createExternalAutomationReceiver()
+                registerReceiverCompat(
+                    ctx = appCtx,
+                    receiver = rcv,
+                    filter = extFilter,
+                    permission = null,
+                )
+                sExternalReceiver = rcv
+                sReceiversRegistered = true
+                updateState { it.copy(broadcastReceiverRegistered = true) }
+            }.onFailure { logErr("register externalReceiver failed", it) }
+
+            queryLiveTlsPortFromAdbService()?.let { port ->
+                if (port in 1024..65535) updateState { it.copy(liveTlsPort = port) }
+            }
+            publishState(appCtx)
+        }
+    }
+
+    private fun createInternalReceiver(): BroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val action = intent.action ?: return
+            when (action) {
+                AdbxContract.ACTION_INTERNAL_PING -> {
+                    val nonce = intent.getStringExtra(AdbxContract.EXTRA_NONCE).orEmpty()
+                    val port = queryLiveTlsPortFromAdbService() ?: sStateSnapshot.liveTlsPort
+                    updateState { it.copy(lastPingNonce = nonce, liveTlsPort = port) }
+                }
+                AdbxContract.ACTION_INTERNAL_SAVE_CONFIG -> {
+                    val b64 = intent.getStringExtra(AdbxContract.EXTRA_CONFIG_B64) ?: return
+                    val decoded = AdbxConfig.decode(b64).normalized()
+                    sCurrentConfig = decoded
+                    writeGlobalStringSafely(context, AdbxContract.GLOBAL_KEY_CONFIG, decoded.encode())
+                    reconcileTimerAfterConfigChange(context)
+                }
+                AdbxContract.ACTION_INTERNAL_SET_WIRELESS -> {
+                    val target = intent.getBooleanExtra(AdbxContract.EXTRA_ENABLED, false)
+                    val source = intent.getStringExtra(AdbxContract.EXTRA_SOURCE).orEmpty().ifBlank { "adb_tool_ui" }
+                    if (!target) cancelScreenOffTimer(context, logIfCanceled = false)
+                    setWirelessAdbWithBypass(context, enabled = target)
+                    recordEvent(
+                        GuardEvent.ACTION_BROADCAST_EXEC,
+                        source,
+                        if (target) "应用内开启无线调试" else "应用内关闭无线调试",
+                    )
+                }
+                AdbxContract.ACTION_INTERNAL_RELOAD_CONFIG -> {
+                    reloadConfig(context)
+                    reconcileTimerAfterConfigChange(context)
+                }
+                AdbxContract.ACTION_INTERNAL_CLEAR_LOGS -> {
+                    sEventBuffer.clear()
+                    persistEvents(context)
+                }
+            }
+        }
+    }
+
+    private fun createLifecycleReceiver(): BroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (isWirelessAdbEnabled(context)) {
+                        armScreenOffTimerIfNeeded(context, reason = "锁屏触发延迟关闭倒计时")
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    cancelScreenOffTimer(context, logIfCanceled = true)
+                }
+                AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM -> {
+                    handleDelayedCloseAlarm(context)
+                }
+            }
+        }
+    }
+
+    private fun createExternalAutomationReceiver(): BroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val action = intent.action ?: return
+            val source = intent.getStringExtra(AdbxContract.EXTRA_SOURCE).orEmpty().ifBlank { "ExternalBroadcast" }
+            val token = intent.getStringExtra(AdbxContract.EXTRA_TOKEN)
+
+            if (!KeepAlivePolicy.verifyBroadcastAccess(sCurrentConfig, token)) {
+                recordEvent(
+                    action = GuardEvent.ACTION_BROADCAST_DENIED,
+                    caller = source,
+                    detail = "拒绝外部广播 $action（已关闭外部广播或 Token 不匹配）",
+                )
+                return
+            }
+
+            when (action) {
+                AdbxContract.ACTION_ENABLE_WIRELESS_ADB -> {
+                    applyOptionalDelayOverride(context, intent)
+                    setWirelessAdbWithBypass(context, enabled = true)
+                    recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播开启无线调试")
+                }
+                AdbxContract.ACTION_DISABLE_WIRELESS_ADB -> {
+                    cancelScreenOffTimer(context, logIfCanceled = false)
+                    setWirelessAdbWithBypass(context, enabled = false)
+                    recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播关闭无线调试")
+                }
+                AdbxContract.ACTION_TOGGLE_WIRELESS_ADB -> {
+                    val target = !isWirelessAdbEnabled(context)
+                    if (!target) cancelScreenOffTimer(context, logIfCanceled = false)
+                    setWirelessAdbWithBypass(context, enabled = target)
+                    recordEvent(
+                        GuardEvent.ACTION_BROADCAST_EXEC,
+                        source,
+                        if (target) "广播切换：开启无线调试" else "广播切换：关闭无线调试",
+                    )
+                }
+                AdbxContract.ACTION_SET_WIRELESS_ADB -> {
+                    @Suppress("DEPRECATION")
+                    val target = KeepAlivePolicy.parseFlexibleBoolean(intent.extras?.get(AdbxContract.EXTRA_ENABLED))
+                    if (target == null) {
+                        recordEvent(
+                            GuardEvent.ACTION_BROADCAST_DENIED,
+                            source,
+                            "SET_WIRELESS_ADB 缺少有效 enabled 参数",
+                        )
+                        return
+                    }
+                    if (target) applyOptionalDelayOverride(context, intent)
+                    else cancelScreenOffTimer(context, logIfCanceled = false)
+                    setWirelessAdbWithBypass(context, enabled = target)
+                    recordEvent(
+                        GuardEvent.ACTION_BROADCAST_EXEC,
+                        source,
+                        if (target) "广播设置无线调试 = 开启" else "广播设置无线调试 = 关闭",
+                    )
+                }
+                AdbxContract.ACTION_SET_KEEP_ALIVE -> {
+                    @Suppress("DEPRECATION")
+                    val enabledOverride = KeepAlivePolicy.parseFlexibleBoolean(
+                        intent.extras?.get(AdbxContract.EXTRA_ENABLED),
+                    )
+                    val delayMinutes = parseDelayExtra(intent)
+                    var next = sCurrentConfig
+                    if (enabledOverride != null) next = next.copy(guardEnabled = enabledOverride)
+                    if (delayMinutes != null) {
+                        next = if (delayMinutes <= 0) {
+                            next.copy(closePolicy = ClosePolicy.NEVER_AUTO_CLOSE)
+                        } else {
+                            next.copy(
+                                closePolicy = ClosePolicy.DELAY_AFTER_SCREEN_OFF,
+                                screenOffDelayMinutes = delayMinutes,
+                            )
+                        }
+                    }
+                    next = next.normalized()
+                    sCurrentConfig = next
+                    writeGlobalStringSafely(context, AdbxContract.GLOBAL_KEY_CONFIG, next.encode())
+                    reconcileTimerAfterConfigChange(context)
+                    val summary = when {
+                        !next.guardEnabled -> "暂停锁屏保护"
+                        next.closePolicy == ClosePolicy.NEVER_AUTO_CLOSE -> "永不自动关闭"
+                        else -> "锁屏 ${next.screenOffDelayMinutes} 分钟后关闭"
+                    }
+                    recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播更新策略：$summary")
+                }
+            }
+        }
+    }
+
+    private fun reconcileTimerAfterConfigChange(ctx: Context) {
+        if (!isScreenInteractive(ctx) && isWirelessAdbEnabled(ctx)) {
+            armScreenOffTimerIfNeeded(ctx, reason = "配置热更新重算倒计时")
+        } else if (!sCurrentConfig.guardEnabled ||
+            sCurrentConfig.closePolicy != ClosePolicy.DELAY_AFTER_SCREEN_OFF
+        ) {
+            cancelScreenOffTimer(ctx, logIfCanceled = false)
+        }
+    }
+
+    private fun armScreenOffTimerIfNeeded(ctx: Context, reason: String) {
+        val cfg = sCurrentConfig
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val deadlineElapsed = KeepAlivePolicy.computeScreenOffDeadline(cfg, nowElapsed)
+        if (deadlineElapsed == null) {
+            cancelScreenOffTimer(ctx, logIfCanceled = false)
+            return
+        }
+        sScreenOffDeadlineElapsedMs = deadlineElapsed
+        val deltaMs = (deadlineElapsed - nowElapsed).coerceAtLeast(1_000L)
+        val deadlineEpoch = System.currentTimeMillis() + deltaMs
+
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val pi = buildAlarmPendingIntent(ctx)
+        if (am != null && pi != null) {
+            runCatching {
+                am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, deadlineElapsed, pi)
+            }.onFailure {
+                sHandler?.postDelayed({ handleDelayedCloseAlarm(ctx) }, deltaMs)
+                logErr("AlarmManager fallback to Handler", it)
+            }
+        } else {
+            sHandler?.postDelayed({ handleDelayedCloseAlarm(ctx) }, deltaMs)
+        }
+
+        updateState { it.copy(screenOffDeadlineEpochMs = deadlineEpoch) }
+        recordEvent(
+            action = GuardEvent.ACTION_TIMER_ARMED,
+            caller = "system_server",
+            detail = "$reason：${cfg.screenOffDelayMinutes} 分钟后自动关闭",
+        )
+    }
+
+    private fun cancelScreenOffTimer(ctx: Context, logIfCanceled: Boolean) {
+        val hadTimer = sScreenOffDeadlineElapsedMs != null
+        sScreenOffDeadlineElapsedMs = null
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        val pi = buildAlarmPendingIntent(ctx)
+        if (am != null && pi != null) {
+            runCatching { am.cancel(pi) }
+        }
+        if (sStateSnapshot.screenOffDeadlineEpochMs != 0L) {
+            updateState { it.copy(screenOffDeadlineEpochMs = 0L) }
+        }
+        if (hadTimer && logIfCanceled) {
+            recordEvent(
+                action = GuardEvent.ACTION_TIMER_CANCELED,
+                caller = "system_server",
+                detail = "屏幕已点亮，取消锁屏自动关闭倒计时",
+            )
+        }
+    }
+
+    private fun handleDelayedCloseAlarm(ctx: Context) {
+        val deadline = sScreenOffDeadlineElapsedMs ?: return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed + 2_000L < deadline) return
+
+        sScreenOffDeadlineElapsedMs = null
+        updateState { it.copy(screenOffDeadlineEpochMs = 0L) }
+
+        if (isScreenInteractive(ctx)) return
+        if (!isWirelessAdbEnabled(ctx)) return
+        if (!sCurrentConfig.guardEnabled || sCurrentConfig.closePolicy != ClosePolicy.DELAY_AFTER_SCREEN_OFF) return
+
+        setWirelessAdbWithBypass(ctx, enabled = false)
+        recordEvent(
+            action = GuardEvent.ACTION_DELAYED_CLOSE,
+            caller = "system_server",
+            detail = "锁屏延迟 ${sCurrentConfig.screenOffDelayMinutes} 分钟已到期，自动关闭无线调试",
+        )
+    }
+
+    private fun applyOptionalDelayOverride(ctx: Context, intent: Intent) {
+        val delayMinutes = parseDelayExtra(intent) ?: return
+        val next = if (delayMinutes <= 0) {
+            sCurrentConfig.copy(guardEnabled = true, closePolicy = ClosePolicy.NEVER_AUTO_CLOSE)
+        } else {
+            sCurrentConfig.copy(
+                guardEnabled = true,
+                closePolicy = ClosePolicy.DELAY_AFTER_SCREEN_OFF,
+                screenOffDelayMinutes = delayMinutes,
+            )
+        }.normalized()
+        sCurrentConfig = next
+        writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_CONFIG, next.encode())
+    }
+
+    private fun parseDelayExtra(intent: Intent): Int? {
+        @Suppress("DEPRECATION")
+        val raw = intent.extras?.get(AdbxContract.EXTRA_DELAY_MINUTES) ?: return null
+        return when (raw) {
+            is Number -> raw.toInt()
+            is String -> raw.trim().toIntOrNull()
+            else -> null
+        }
+    }
+
+    private fun setWirelessAdbWithBypass(ctx: Context, enabled: Boolean) {
+        sInternalBypass.set(true)
+        try {
+            Settings.Global.putInt(ctx.contentResolver, "adb_wifi_enabled", if (enabled) 1 else 0)
+        } catch (t: Throwable) {
+            logErr("setWirelessAdbWithBypass($enabled) failed", t)
+        } finally {
+            sInternalBypass.set(false)
+        }
+    }
+
+    private fun stopActiveResourcesForHotReload() {
+        val handler = sHandler
+        sHandler = null
+        runCatching { handler?.removeCallbacksAndMessages(null) }
+
+        val thread = sHandlerThread
+        sHandlerThread = null
+        if (thread != null) {
+            runCatching {
+                thread.quitSafely()
+                if (Thread.currentThread() !== thread && thread.isAlive) {
+                    thread.join(HOT_RELOAD_JOIN_TIMEOUT_MS)
+                }
+            }
+        }
+
+        val ctx = sSystemContext
+        val obs = sConfigObserver
+        sConfigObserver = null
+        if (obs != null && ctx != null) {
+            runCatching { ctx.contentResolver.unregisterContentObserver(obs) }
+        }
+        val rcvs = listOfNotNull(sInternalReceiver, sLifecycleReceiver, sExternalReceiver)
+        sInternalReceiver = null
+        sLifecycleReceiver = null
+        sExternalReceiver = null
+        sReceiversRegistered = false
+        if (ctx != null) {
+            for (r in rcvs) {
+                runCatching { ctx.unregisterReceiver(r) }
+            }
+        }
+    }
+
+    private fun clearInMemoryStateForHotReload() {
+        sInstalled = false
+        sSettingsHooked = false
+        sMountedHookIds.clear()
+        sSystemContext = null
+        sSystemClassLoader = null
+        sSettingsClassLoader = null
+        sAdbServiceInstance = null
+        sScreenOffDeadlineElapsedMs = null
+        sEventBuffer.clear()
+    }
+
+    private fun restoreStateFromHotReload(savedObj: Any?) {
+        val state = savedObj as? Map<*, *> ?: return
+        (state[STATE_CONTEXT] as? Context)?.let { sSystemContext = it }
+        (state[STATE_SYSTEM_CL] as? ClassLoader)?.let { sSystemClassLoader = it }
+        (state[STATE_SETTINGS_CL] as? ClassLoader)?.let { sSettingsClassLoader = it }
+        state[STATE_ADB_SERVICE]?.let { sAdbServiceInstance = it }
+        (state[STATE_HOT_RELOAD_COUNT] as? Int)?.let { sHotReloadCount = it }
+        (state[STATE_DEADLINE_ELAPSED] as? Long)?.let {
+            sScreenOffDeadlineElapsedMs = if (it > 0L) it else null
+        }
+        val tlsPort = (state[STATE_LIVE_TLS_PORT] as? Int) ?: 0
+        val deadlineEpoch = (state[STATE_DEADLINE_EPOCH] as? Long) ?: 0L
+        (state[STATE_CONFIG_B64] as? String)?.let { sCurrentConfig = AdbxConfig.decode(it) }
+        (state[STATE_EVENTS_B64] as? String)?.let {
+            sEventBuffer.clear()
+            sEventBuffer.addAll(GuardEvent.decodeList(it))
+        }
+        sStateSnapshot = sStateSnapshot.copy(
+            liveTlsPort = tlsPort,
+            screenOffDeadlineEpochMs = deadlineEpoch,
+            hotReloadCount = sHotReloadCount,
+            hookFingerprint = HOOK_FINGERPRINT,
+            apiVersion = safeApiVersion(),
+        )
+    }
+
+    private fun readInstalledHookFingerprint(): String? {
+        val ctx = sSystemContext ?: acquireSystemContext() ?: return null
+        return runCatching {
+            val appInfo = ctx.packageManager.getApplicationInfo(
+                AdbxContract.PACKAGE_NAME,
+                PackageManager.GET_META_DATA,
+            )
+            val raw = appInfo.metaData?.get(AdbxContract.META_HOOK_FINGERPRINT)
+            raw?.toString()?.trim()
+        }.getOrNull()
+    }
+
+    private fun isInSystemServerProcess(): Boolean {
+        if (sIsSystemServer) return true
+        val p = sProcessName ?: return true
+        return p == "system" || p == "android" || p == "system_server"
+    }
+
+    private fun safeApiVersion(): Int = runCatching { apiVersion }.getOrDefault(102)
+
+    private fun updateState(transform: (HookStateSnapshot) -> HookStateSnapshot) {
+        sStateSnapshot = transform(sStateSnapshot).copy(
+            bootId = BootId.current(),
+            updatedAtEpochMs = System.currentTimeMillis(),
+            apiVersion = safeApiVersion(),
+            hookFingerprint = HOOK_FINGERPRINT,
+            hotReloadCount = sHotReloadCount,
+        )
+        sSystemContext?.let { publishState(it) }
+    }
+
+    private fun publishState(ctx: Context) {
+        writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_HOOK_STATE, sStateSnapshot.encode())
+    }
+
+    private fun recordEvent(action: String, caller: String, detail: String) {
+        val ctx = sSystemContext
+        val screenOn = ctx?.let { isScreenInteractive(it) } ?: true
+        sEventBuffer.add(
+            GuardEvent(
+                timestampMs = System.currentTimeMillis(),
+                action = action,
+                caller = caller,
+                detail = detail,
+                screenOn = screenOn,
+            ),
+        )
+        while (sEventBuffer.size > GuardEvent.MAX_EVENTS) {
+            sEventBuffer.removeAt(0)
+        }
+        if (ctx != null) persistEvents(ctx)
+    }
+
+    private fun persistEvents(ctx: Context) {
+        writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_EVENTS, GuardEvent.encodeList(sEventBuffer.toList()))
+    }
+
+    private fun reloadConfig(ctx: Context) {
+        val raw = runCatching {
+            Settings.Global.getString(ctx.contentResolver, AdbxContract.GLOBAL_KEY_CONFIG)
+        }.getOrNull()
+        sCurrentConfig = AdbxConfig.decode(raw)
+    }
+
+    private fun loadExistingEvents(ctx: Context) {
+        val raw = runCatching {
+            Settings.Global.getString(ctx.contentResolver, AdbxContract.GLOBAL_KEY_EVENTS)
+        }.getOrNull()
+        val existing = GuardEvent.decodeList(raw)
+        if (existing.isNotEmpty() && sEventBuffer.isEmpty()) {
+            sEventBuffer.addAll(existing)
+        }
+    }
+
+    private fun queryLiveTlsPortFromAdbService(): Int? {
+        val svc = sAdbServiceInstance ?: return null
+        return runCatching {
+            val m = findDeclaredMethod(svc.javaClass, "getAdbWirelessPort") ?: return null
+            val port = m.invoke(svc) as? Int ?: 0
+            if (port in 1024..65535) port else 0
+        }.getOrNull()
+    }
+
+    private fun buildAlarmPendingIntent(ctx: Context): PendingIntent? = runCatching {
+        PendingIntent.getBroadcast(
+            ctx,
+            0xADB2,
+            Intent(AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM).setPackage(AdbxContract.SYSTEM_PACKAGE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }.getOrNull()
+
+    private fun registerReceiverCompat(
+        ctx: Context,
+        receiver: BroadcastReceiver,
+        filter: IntentFilter,
+        permission: String?,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ctx.registerReceiver(receiver, filter, permission, sHandler, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            ctx.registerReceiver(receiver, filter, permission, sHandler)
+        }
+    }
+
+    private fun tryUpdateAdbConnectionBssid(receiverObj: Any, newBssid: String): Boolean {
+        return runCatching {
+            val handler = getFieldValue(receiverObj, "this\$1") ?: return false
+            val manager = getFieldValue(handler, "this\$0") ?: return false
+            val connInfo = getFieldValue(manager, "mAdbConnectionInfo") ?: return false
+            synchronized(connInfo) {
+                val oldBssid = findDeclaredMethod(connInfo.javaClass, "getBSSID")?.invoke(connInfo) as? String
+                if (oldBssid == newBssid) return false
+                setFieldValue(connInfo, "mBssid", newBssid)
+                true
+            }
+        }.getOrElse { false }
+    }
+
+    private fun resolveCallerPackage(providerObj: Any?, ctx: Context?, uid: Int): String {
+        val fromProvider = runCatching {
+            providerObj?.javaClass?.getMethod("getCallingPackage")?.invoke(providerObj) as? String
+        }.getOrNull()
+        if (!fromProvider.isNullOrBlank()) return fromProvider
+        if (uid == 1000) return "android"
+        if (uid == 2000) return "com.android.shell"
+        if (uid == 0) return ""
+        return runCatching { ctx?.packageManager?.getPackagesForUid(uid)?.firstOrNull().orEmpty() }
+            .getOrDefault("")
+    }
+
+    private fun formatCaller(pkg: String, uid: Int): String =
+        if (pkg.isBlank()) "uid:$uid" else "$pkg($uid)"
+
+    private fun isWirelessAdbEnabled(ctx: Context): Boolean = runCatching {
+        Settings.Global.getInt(ctx.contentResolver, "adb_wifi_enabled", 0) == 1
+    }.getOrDefault(false)
+
+    private fun isScreenInteractive(ctx: Context): Boolean = runCatching {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isInteractive ?: true
+    }.getOrDefault(true)
+
+    private fun writeGlobalStringSafely(ctx: Context, key: String, value: String) {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            Settings.Global.putString(ctx.contentResolver, key, value)
+        } catch (t: Throwable) {
+            logErr("writeGlobalStringSafely($key) failed", t)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun acquireSystemContext(): Context? = runCatching {
+        val atClass = Class.forName("android.app.ActivityThread")
+        val currentAt = atClass.getDeclaredMethod("currentActivityThread").apply { isAccessible = true }.invoke(null)
+            ?: return null
+        atClass.getDeclaredMethod("getSystemContext").apply { isAccessible = true }.invoke(currentAt) as? Context
+    }.getOrNull()
+
+    private fun logInfo(msg: String) {
+        runCatching { log(Log.INFO, AdbxContract.TAG, msg) }
+    }
+
+    private fun logErr(msg: String, t: Throwable) {
+        runCatching { log(Log.ERROR, AdbxContract.TAG, "$msg: ${t.javaClass.simpleName}: ${t.message}", t) }
+    }
+
+    companion object {
+        private val LOCK = Any()
+
+        private const val HOOK_FINGERPRINT = BuildConfig.HOOK_FINGERPRINT
+        private const val MAX_INIT_RETRY = 15
+        private const val INIT_RETRY_DELAY_MS = 3_000L
+        private const val HOT_RELOAD_JOIN_TIMEOUT_MS = 500L
+
+        const val HOOK_ID_ADB_SYSTEM_READY = "adbtool_adb_system_ready"
+        const val HOOK_ID_ADB_PORT_INFO = "adbtool_adb_port_info"
+        const val HOOK_ID_WIFI_RECEIVER = "adbtool_wifi_receiver"
+        const val HOOK_ID_SETTINGS_MUTATE_PREFIX = "adbtool_settings_mutate_"
+
+        // 跨 ClassLoader 安全的纯标准类型热重载状态键
+        private const val STATE_CONTEXT = "ctx"
+        private const val STATE_SYSTEM_CL = "sys_cl"
+        private const val STATE_SETTINGS_CL = "settings_cl"
+        private const val STATE_ADB_SERVICE = "adb_svc"
+        private const val STATE_HOT_RELOAD_COUNT = "hot_reload_count"
+        private const val STATE_LIVE_TLS_PORT = "live_tls_port"
+        private const val STATE_DEADLINE_ELAPSED = "deadline_elapsed"
+        private const val STATE_DEADLINE_EPOCH = "deadline_epoch"
+        private const val STATE_CONFIG_B64 = "config_b64"
+        private const val STATE_EVENTS_B64 = "events_b64"
+
+        @Volatile private var sModuleInstance: AdbxXposedModule? = null
+        @Volatile private var sProcessName: String? = null
+        @Volatile private var sIsSystemServer: Boolean = false
+        @Volatile private var sInstalled: Boolean = false
+        @Volatile private var sSettingsHooked: Boolean = false
+        @Volatile private var sReceiversRegistered: Boolean = false
+        @Volatile private var sHotReloadCount: Int = 0
+
+        @Volatile private var sSystemContext: Context? = null
+        @Volatile private var sSystemClassLoader: ClassLoader? = null
+        @Volatile private var sSettingsClassLoader: ClassLoader? = null
+        @Volatile private var sAdbServiceInstance: Any? = null
+        @Volatile private var sScreenOffDeadlineElapsedMs: Long? = null
+        @Volatile private var sCurrentConfig: AdbxConfig = AdbxConfig()
+        @Volatile private var sStateSnapshot: HookStateSnapshot = HookStateSnapshot(
+            bootId = BootId.current(),
+            hookFingerprint = HOOK_FINGERPRINT,
+        )
+
+        @Volatile private var sHandlerThread: HandlerThread? = null
+        @Volatile private var sHandler: Handler? = null
+        @Volatile private var sConfigObserver: ContentObserver? = null
+        @Volatile private var sInternalReceiver: BroadcastReceiver? = null
+        @Volatile private var sLifecycleReceiver: BroadcastReceiver? = null
+        @Volatile private var sExternalReceiver: BroadcastReceiver? = null
+
+        private val sMountedHookIds = LinkedHashSet<String>()
+        private val sEventBuffer = CopyOnWriteArrayList<GuardEvent>()
+
+        private val sInternalBypass = object : ThreadLocal<Boolean>() {
+            override fun initialValue(): Boolean = false
+        }
+
+        /**
+         * 卸载热重载后新代不再挂载的旧代 Hook 句柄，防止僵尸钩子残留。
+         */
+        internal fun unhookStaleHandles(
+            oldHandles: List<XposedInterface.HookHandle>?,
+            activeHookIds: Set<String>,
+        ): List<String> {
+            val unhooked = mutableListOf<String>()
+            if (oldHandles.isNullOrEmpty()) return unhooked
+            for (handle in oldHandles) {
+                val id = runCatching { handle.id }.getOrNull()
+                if (id != null && id in activeHookIds) continue
+                val label = id?.takeIf { it.isNotEmpty() } ?: handle.executable.toString()
+                runCatching {
+                    handle.unhook()
+                    unhooked.add(label)
+                }
+            }
+            return unhooked
+        }
+
+        private fun resolveClassLoader(
+            oldHandles: List<XposedInterface.HookHandle>?,
+            targetPrefix: String,
+            fallback: ClassLoader?,
+        ): ClassLoader? {
+            if (!oldHandles.isNullOrEmpty()) {
+                for (handle in oldHandles) {
+                    val cls = runCatching { handle.executable.declaringClass }.getOrNull() ?: continue
+                    if (cls.name.startsWith(targetPrefix)) {
+                        return cls.classLoader
+                    }
+                }
+            }
+            return fallback
+        }
+
+        private fun findClassOrNull(name: String, cl: ClassLoader): Class<*>? = runCatching {
+            Class.forName(name, false, cl)
+        }.getOrNull()
+
+        private fun findDeclaredMethod(
+            clazz: Class<*>,
+            name: String,
+            vararg paramTypes: Class<*>,
+        ): Method? {
+            var cur: Class<*>? = clazz
+            while (cur != null) {
+                runCatching {
+                    return cur.getDeclaredMethod(name, *paramTypes).apply { isAccessible = true }
+                }
+                cur = cur.superclass
+            }
+            return null
+        }
+
+        private fun getFieldValue(target: Any, fieldName: String): Any? {
+            var cur: Class<*>? = target.javaClass
+            while (cur != null) {
+                runCatching {
+                    val f = cur.getDeclaredField(fieldName)
+                    f.isAccessible = true
+                    return f.get(target)
+                }
+                cur = cur.superclass
+            }
+            return null
+        }
+
+        private fun setFieldValue(target: Any, fieldName: String, value: Any?) {
+            var cur: Class<*>? = target.javaClass
+            while (cur != null) {
+                runCatching {
+                    val f = cur.getDeclaredField(fieldName)
+                    f.isAccessible = true
+                    f.set(target, value)
+                    return
+                }
+                cur = cur.superclass
+            }
+        }
+    }
+}

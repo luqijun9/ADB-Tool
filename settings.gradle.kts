@@ -11,9 +11,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://api.xposed.info/")
     }
 }
 
-rootProject.name = "ADB_X"
+rootProject.name = "ADB Tool"
 include(":app")

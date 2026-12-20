@@ -149,7 +149,7 @@ fun AdbxApp() {
                     selectedTab == 0 && liveState.wirelessTlsEnabled -> "无线调试已开启"
                     selectedTab == 1 -> "MacroDroid / Tasker 广播与快捷磁贴"
                     selectedTab == 2 -> "共 ${liveState.recentEvents.size} 条系统审计记录"
-                    else -> "ADB_X v2"
+                    else -> "ADB Tool"
                 },
                 scrollBehavior = scrollBehavior,
                 actions = {
@@ -243,7 +243,7 @@ fun AdbxApp() {
                         scope.launch {
                             val ok = AdbRepository.pingHook(context)
                             refreshAll(withPing = false)
-                            showTip(if (ok) "system_server Hook 实时心跳正常" else "未收到 Hook 响应，请在 LSPosed 勾选「系统框架」并重启")
+                            showTip(if (ok) "system_server API 102 Hook 实时心跳正常" else "未收到 Hook 响应，请在 LSPosed 启用 ADB Tool 并重启")
                         }
                     },
                     onCopy = ::copyText,
@@ -269,7 +269,7 @@ fun AdbxApp() {
                             showTip("已清空拦截日志")
                         }
                     },
-                    onCopyAll = { text -> copyText("ADB_X 日志", text, "已复制全部日志") },
+                    onCopyAll = { text -> copyText("ADB Tool 日志", text, "已复制全部日志") },
                 )
             }
         }

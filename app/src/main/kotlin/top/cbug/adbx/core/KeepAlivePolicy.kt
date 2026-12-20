@@ -115,6 +115,25 @@ object KeepAlivePolicy {
     }
 
     /**
+     * 判断 API 102 热重载是否应该执行。
+     *
+     * ① 解决场景：仅修改 App Compose UI / 资源重装 APK 时，若盲目触发热重载会把整包 Dex
+     *    重复映射到 system_server 匿名内存中导致内存累积；
+     * ② 判断边界：比对当前运行代的 BuildConfig.HOOK_FINGERPRINT 与新安装 APK 的 meta-data 指纹，
+     *    完全一致时返回 false 跳过热重载；
+     * ③ 兜底策略：任一方指纹为空或读取失败时返回 true 放行热重载，绝不漏掉系统 Hook 更新。
+     */
+    fun shouldHotReloadForFingerprint(
+        runningFingerprint: String?,
+        installedFingerprint: String?,
+    ): Boolean {
+        val current = runningFingerprint?.trim().orEmpty()
+        val installed = installedFingerprint?.trim().orEmpty()
+        if (current.isEmpty() || installed.isEmpty()) return true
+        return current != installed
+    }
+
+    /**
      * 兼容 MacroDroid / Tasker 多种 Extra 类型解析布尔值（Boolean / Int / String）。
      */
     fun parseFlexibleBoolean(raw: Any?): Boolean? = when (raw) {

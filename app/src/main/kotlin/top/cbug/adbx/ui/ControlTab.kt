@@ -235,19 +235,21 @@ fun ControlTab(
                 val h = liveState.hookState
                 val hookSummary = if (liveState.hookAlive) {
                     buildString {
-                        append("本次开机已激活 · ")
-                        append("SettingsProvider:")
+                        append("API ${if (h.apiVersion > 0) h.apiVersion else 102}")
+                        if (h.hookFingerprint.isNotBlank()) append(" · fp:${h.hookFingerprint.take(8)}")
+                        if (h.hotReloadCount > 0) append(" · 热重载 ${h.hotReloadCount} 次")
+                        append("\nSettingsProvider:")
                         append(if (h.settingsProviderHooked) "✓" else "✗")
                         append("  WiFi监听:")
                         append(if (h.wifiReceiverHooked) "✓" else "✗")
-                        append("  广播:")
+                        append("  系统广播:")
                         append(if (h.broadcastReceiverRegistered) "✓" else "✗")
                     }
                 } else {
-                    "未检测到本次开机的 system_server Hook，请在 LSPosed 勾选「系统框架 (android)」并重启"
+                    "未检测到本次开机的 system_server Hook，请在 LSPosed 启用 ADB Tool（静态作用域 system）并重启"
                 }
                 ArrowPreference(
-                    title = "LSPosed 系统框架 Hook",
+                    title = "LSPosed 系统框架 Hook (API 102)",
                     summary = hookSummary,
                     endActions = {
                         StatusDot(active = liveState.hookAlive)
