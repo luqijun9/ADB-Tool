@@ -265,18 +265,18 @@ fun ControlTab(
                 )
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                 ArrowPreference(
-                    title = "Root 权限（KernelSU / Magisk）",
+                    title = "Root 权限（可选）",
                     summary = if (liveState.hasRoot) {
-                        "已通过 uid=0 实测，支持配置同步、ss 端口校验与固定 TCP 端口"
+                        "已授权 uid=0：支持固定 TCP 端口、ss 端口校验与无 LSPosed 兜底"
                     } else {
-                        "未获取到 Root 权限，请在 KernelSU/Magisk 中放行本应用"
+                        "未授权（不影响核心功能：锁屏防关闭、延迟关闭、广播与地址复制均免 Root，仅固定 TCP 端口需要）"
                     },
                     endActions = {
                         StatusDot(active = liveState.hasRoot)
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (liveState.hasRoot) "已授权" else "未授权",
-                            color = if (liveState.hasRoot) Color(0xFF1F9D55) else Color(0xFFDC2626),
+                            text = if (liveState.hasRoot) "已授权" else "可选",
+                            color = if (liveState.hasRoot) Color(0xFF1F9D55) else COUITheme.colorScheme.labelTertiary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                         )
