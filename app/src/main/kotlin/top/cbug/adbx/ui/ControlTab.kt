@@ -185,17 +185,15 @@ fun ControlTab(
                     .padding(bottom = 16.dp),
             ) {
                 SwitchPreference(
-                    title = "固定 TCP 端口模式（adb tcpip）",
+                    title = "固定 TCP 端口模式（需 Root）",
                     summary = when {
-                        liveState.fixedTcpPort != null && liveState.fixedTcpVerified ->
-                            "已实测监听 TCP:${liveState.fixedTcpPort}（adbd 活跃）"
                         liveState.fixedTcpPort != null ->
-                            "属性已设为 ${liveState.fixedTcpPort}（等待 adbd 确认）"
+                            "已启用 TCP:${liveState.fixedTcpPort}（修改 service.adb.tcp.port 需 Root 且会短暂重启 adbd）"
                         else ->
-                            "关闭状态（仅使用 Android 原生随机 TLS 端口）；开启会短暂重启 adbd"
+                            "关闭状态（使用原生随机 TLS 端口）；开启时按需请求 Root 绑定固定端口"
                     },
                     checked = liveState.fixedTcpPort != null,
-                    enabled = !busy && liveState.hasRoot,
+                    enabled = !busy,
                     onCheckedChange = { target -> onToggleFixedTcp(target) },
                 )
                 HorizontalDivider(Modifier.padding(horizontal = 16.dp))
@@ -262,26 +260,6 @@ fun ControlTab(
                         )
                     },
                     onClick = onPingHook,
-                )
-                HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                ArrowPreference(
-                    title = "Root 权限（可选）",
-                    summary = if (liveState.hasRoot) {
-                        "已授权 uid=0：支持固定 TCP 端口、ss 端口校验与无 LSPosed 兜底"
-                    } else {
-                        "未授权（不影响核心功能：锁屏防关闭、延迟关闭、广播与地址复制均免 Root，仅固定 TCP 端口需要）"
-                    },
-                    endActions = {
-                        StatusDot(active = liveState.hasRoot)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (liveState.hasRoot) "已授权" else "可选",
-                            color = if (liveState.hasRoot) Color(0xFF1F9D55) else COUITheme.colorScheme.labelTertiary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    },
-                    onClick = null,
                 )
             }
         }
@@ -393,11 +371,7 @@ private fun LiveStatusHeroCard(
             )
             append("   ·   固定 TCP: ")
             append(
-                when {
-                    liveState.fixedTcpPort != null && liveState.fixedTcpVerified -> ":${liveState.fixedTcpPort} (已监听)"
-                    liveState.fixedTcpPort != null -> ":${liveState.fixedTcpPort}"
-                    else -> "关"
-                },
+                if (liveState.fixedTcpPort != null) ":${liveState.fixedTcpPort}" else "关",
             )
         }
         Text(

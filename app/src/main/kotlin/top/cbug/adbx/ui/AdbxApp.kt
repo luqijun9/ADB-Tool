@@ -91,7 +91,7 @@ fun AdbxApp() {
         scope.launch {
             val synced = AdbRepository.saveConfig(context, next)
             if (!synced) {
-                showTip("已保存到本地，但写入系统配置失败（请确认已授予 Root）")
+                showTip("已保存到本地，但 system_server 未响应（请确认已在 LSPosed 启用 ADB Tool 并重启）")
             }
             liveState = AdbRepository.inspectLiveState(context, withPing = false)
         }
@@ -213,7 +213,7 @@ fun AdbxApp() {
                                 showTip(if (target) "已开启无线调试" else "已关闭无线调试")
                                 refreshAll(withPing = false, autoCopyIfConfigured = target)
                             } else {
-                                showTip("切换失败，请确认 Root 或 LSPosed 模块已启用")
+                                showTip("切换失败，请确认已在 LSPosed 启用 ADB Tool（system 作用域）并重启")
                                 refreshAll(withPing = false)
                             }
                         }

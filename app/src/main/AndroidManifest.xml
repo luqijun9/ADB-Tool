@@ -40,27 +40,22 @@
         </activity>
 
         <!--
-            外部自动化（MacroDroid / Tasker / adb am broadcast）显式广播兜底接收器。
-            - 常规无线调试开关与锁屏策略推荐直接发给包名 `android`（或留空），由 system_server 原生接收器
-              直接执行，完全不需要 ADB Tool 在后台运行；
-            - 固定 TCP 端口切换（需要 Root 重启 adbd）或未激活 LSPosed 时的兜底，通过显式发给
-              `top.cbug.adbx` 由本 Receiver 在后台协程执行。
+            固定 TCP 端口专用广播接收器（需显式发给包名 `top.cbug.adbx`）。
+            原因：Android 15 SELinux `plat_sepolicy.cil` 对 `system_server` 写入
+            `service.adb.tcp.port` (adbd_config_prop) 设有 neverallow，因此固定 TCP 端口切换
+            由本 Receiver 在后台协程按需通过 Root 执行；
+            其余全部无线调试开关与锁屏延迟广播均由 system_server 原生接收器直接处理（发给 `android`）。
         -->
         <receiver
             android:name=".automation.AdbControlReceiver"
             android:exported="true">
             <intent-filter>
-                <action android:name="top.cbug.adbx.action.ENABLE_WIRELESS_ADB" />
-                <action android:name="top.cbug.adbx.action.DISABLE_WIRELESS_ADB" />
-                <action android:name="top.cbug.adbx.action.TOGGLE_WIRELESS_ADB" />
-                <action android:name="top.cbug.adbx.action.SET_WIRELESS_ADB" />
-                <action android:name="top.cbug.adbx.action.SET_KEEP_ALIVE" />
                 <action android:name="top.cbug.adbx.action.ENABLE_FIXED_TCP" />
                 <action android:name="top.cbug.adbx.action.DISABLE_FIXED_TCP" />
             </intent-filter>
         </receiver>
 
-        <!-- 系统快捷设置磁贴：下拉通知栏一键开关无线调试 -->
+        <!-- 系统快捷设置磁贴：下拉通知栏一键开关无线调试（直连 system_server，零 Root） -->
         <service
             android:name=".automation.WirelessAdbTileService"
             android:exported="true"

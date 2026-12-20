@@ -61,8 +61,8 @@ fun AutomationTab(
     val scope = rememberCoroutineScope()
     var showTokenDialog by remember { mutableStateOf(false) }
 
-        val docs = remember(liveState.hookAlive, config.fixedTcpPort) {
-        val tlsTargetPkg = if (liveState.hookAlive) AdbxContract.SYSTEM_PACKAGE else AdbxContract.PACKAGE_NAME
+    val docs = remember(config.fixedTcpPort) {
+        val tlsTargetPkg = AdbxContract.SYSTEM_PACKAGE
         listOf(
             BroadcastActionDoc(
                 title = "开启无线调试",
@@ -165,11 +165,7 @@ fun AutomationTab(
             ) {
                 SwitchPreference(
                     title = "允许外部广播控制",
-                    summary = if (liveState.hookAlive) {
-                        "已直连 system_server：即使本 App 被 ColorOS 冻结也能即时响应"
-                    } else {
-                        "当前为纯 Root 兜底模式：MacroDroid 请同时填写包名 ${AdbxContract.PACKAGE_NAME}"
-                    },
+                    summary = "直连 system_server（发给包名 android）：零 Root、即使 ADB Tool 彻底关闭或被冻结也能即时响应",
                     checked = config.broadcastControlEnabled,
                     onCheckedChange = { checked ->
                         onUpdateConfig { it.copy(broadcastControlEnabled = checked) }
