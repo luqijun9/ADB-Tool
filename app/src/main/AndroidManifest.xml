@@ -2,6 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!--
+        coui-blur-android:2.3.0 因依赖 Android 13 RuntimeShader 声明了 minSdk=33；
+        本工程 minSdk=30（Android 11+），AdbxApp 已通过 isRuntimeShaderSupported()
+        将所有 coui-blur 录制与毛玻璃采样严格门控至 API 33+，API 30~32 自动跳过模糊并
+        回退至 COUI 官方不透明悬浮胶囊背景，因此 overrideLibrary 安全无运行时风险。
+    -->
+    <uses-sdk tools:overrideLibrary="io.github.suqi8.coui.kmp.blur" />
+
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

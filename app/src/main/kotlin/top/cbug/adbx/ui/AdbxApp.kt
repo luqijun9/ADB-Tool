@@ -10,8 +10,10 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,7 +22,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -28,19 +32,30 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.suqi8.coui.kmp.basic.COUIScrollBehavior
+import io.github.suqi8.coui.kmp.basic.FloatingNavigationBar
+import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarItem
+import io.github.suqi8.coui.kmp.basic.FloatingNavigationBarScrim
 import io.github.suqi8.coui.kmp.basic.Icon
 import io.github.suqi8.coui.kmp.basic.IconButton
-import io.github.suqi8.coui.kmp.basic.NavigationBar
-import io.github.suqi8.coui.kmp.basic.NavigationBarDisplayMode
-import io.github.suqi8.coui.kmp.basic.NavigationBarItem
 import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.SnackbarHost
 import io.github.suqi8.coui.kmp.basic.SnackbarHostState
 import io.github.suqi8.coui.kmp.basic.TopAppBar
+import io.github.suqi8.coui.kmp.blur.ViewBlurStyle
+import io.github.suqi8.coui.kmp.blur.couiViewBlur
+import io.github.suqi8.coui.kmp.blur.layerBackdrop
+import io.github.suqi8.coui.kmp.blur.rememberLayerBackdrop
+import io.github.suqi8.coui.kmp.effect.LocalMaterialBackdrop
+import io.github.suqi8.coui.kmp.effect.MaterialBackdropProvider
+import io.github.suqi8.coui.kmp.effect.MaterialBackdropSpec
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Link
 import io.github.suqi8.coui.kmp.icon.extended.More
+import io.github.suqi8.coui.kmp.icon.extended.Notes
+import io.github.suqi8.coui.kmp.icon.extended.NotesFill
 import io.github.suqi8.coui.kmp.icon.extended.Tune
+import io.github.suqi8.coui.kmp.shader.isRuntimeShaderSupported
+import io.github.suqi8.coui.kmp.theme.COUITheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -203,10 +218,45 @@ fun AdbxApp() {
         }
     }
 
+    val pageColor = COUITheme.colorScheme.backgroundWithCard
+    // ① 解决的真实场景与版本边界：本工程 minSdk=30，而 coui-blur 的 RuntimeShader 毛玻璃仅在
+    //    Android 13 (API 33+) 可用；FloatingNavigationBar 一旦读到非空的 LocalMaterialBackdrop
+    //    就会把自身底色置为 Transparent 交由 backdrop 绘制。
+    // ② 防御边界：仅在 isRuntimeShaderSupported() 为 true 时才创建 LayerBackdrop（使用默认单次录制
+    //    onDraw + backgroundColor 铺底，避免每帧双倍绘制并防止透明边缘色块）并注入 LocalMaterialBackdrop；
+    //    API 30~32 完全跳过 coui-blur 类加载与离屏图层录制，LocalMaterialBackdrop 保持 null，
+    //    自动触发 FloatingNavigationBar 内置兜底逻辑回退为不透明 ?couiColorBar。
+    val blurSupported = remember { isRuntimeShaderSupported() }
+    val pageBackdrop = if (blurSupported) {
+        rememberLayerBackdrop(backgroundColor = pageColor)
+    } else {
+        null
+    }
+    val bottomBarBackdropProvider = remember(pageBackdrop) {
+        pageBackdrop?.let { backdrop ->
+            object : MaterialBackdropProvider {
+                override fun materialBackdrop(spec: MaterialBackdropSpec, shape: Shape): Modifier =
+                    Modifier.couiViewBlur(
+                        backdrop = backdrop,
+                        style = spec.toViewBlurStyle(),
+                        shape = shape,
+                    )
+
+                override fun animatedMaterialBackdrop(spec: () -> MaterialBackdropSpec, shape: Shape): Modifier =
+                    Modifier.couiViewBlur(
+                        backdrop = backdrop,
+                        style = { spec().toViewBlurStyle() },
+                        shape = shape,
+                    )
+            }
+        }
+    }
+
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
             .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = pageColor,
         topBar = {
             TopAppBar(
                 title = TAB_TITLES[selectedTab],
@@ -237,34 +287,47 @@ fun AdbxApp() {
             )
         },
         bottomBar = {
-            NavigationBar(
-                mode = NavigationBarDisplayMode.IconAndText,
-            ) {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = COUIIcons.Tune,
-                    label = TAB_TITLES[0],
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = COUIIcons.Link,
-                    label = TAB_TITLES[1],
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = COUIIcons.More,
-                    label = TAB_TITLES[2],
-                )
+            // 录制层（content 上的 layerBackdrop）与采样方（bottomBar）严格分离为兄弟节点，避免自采样闪烁。
+            // FloatingNavigationBarScrim 置于正文之上、胶囊之下，为手势导航区提供 COUI 17 底部渐变淡出。
+            CompositionLocalProvider(LocalMaterialBackdrop provides bottomBarBackdropProvider) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    FloatingNavigationBarScrim(
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        color = pageColor,
+                    )
+                    FloatingNavigationBar {
+                        FloatingNavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            icon = COUIIcons.Tune,
+                            label = TAB_TITLES[0],
+                        )
+                        FloatingNavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            icon = COUIIcons.Link,
+                            label = TAB_TITLES[1],
+                        )
+                        FloatingNavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = COUIIcons.Notes,
+                            selectedIcon = COUIIcons.NotesFill,
+                            label = TAB_TITLES[2],
+                        )
+                    }
+                }
             }
         },
         snackbarHost = {
             SnackbarHost(state = snackbarHostState)
         },
     ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (pageBackdrop != null) Modifier.layerBackdrop(pageBackdrop) else Modifier),
+        ) {
             when (selectedTab) {
                 0 -> ControlTab(
                     contentPadding = innerPadding,
@@ -352,3 +415,11 @@ fun AdbxApp() {
         }
     }
 }
+
+private fun MaterialBackdropSpec.toViewBlurStyle(): ViewBlurStyle = ViewBlurStyle(
+    blurRadiusPx = blurRadiusPx,
+    layer1 = layer1,
+    mode1 = mode1,
+    layer2 = layer2,
+    mode2 = mode2,
+)

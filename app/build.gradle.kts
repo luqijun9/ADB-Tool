@@ -93,6 +93,7 @@ dependencies {
 
     // suqi8/coui 2.3.0 — ColorOS-styled Jetpack Compose UI library
     implementation("io.github.suqi8.coui.kmp:coui-ui-android:2.3.0")
+    implementation("io.github.suqi8.coui.kmp:coui-blur-android:2.3.0")
     implementation("io.github.suqi8.coui.kmp:coui-preference-android:2.3.0")
     implementation("io.github.suqi8.coui.kmp:coui-icons-android:2.3.0")
 
