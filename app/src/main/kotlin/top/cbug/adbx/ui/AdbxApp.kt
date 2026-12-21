@@ -9,9 +9,11 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -24,10 +26,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -41,20 +41,17 @@ import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.SnackbarHost
 import io.github.suqi8.coui.kmp.basic.SnackbarHostState
 import io.github.suqi8.coui.kmp.basic.TopAppBar
-import io.github.suqi8.coui.kmp.blur.ViewBlurStyle
-import io.github.suqi8.coui.kmp.blur.couiViewBlur
+import io.github.suqi8.coui.kmp.blur.TopAppBarGlow
 import io.github.suqi8.coui.kmp.blur.layerBackdrop
-import io.github.suqi8.coui.kmp.blur.rememberLayerBackdrop
 import io.github.suqi8.coui.kmp.effect.LocalMaterialBackdrop
-import io.github.suqi8.coui.kmp.effect.MaterialBackdropProvider
-import io.github.suqi8.coui.kmp.effect.MaterialBackdropSpec
+import io.github.suqi8.coui.kmp.effect.LocalPanelMaterialBlur
+import io.github.suqi8.coui.kmp.effect.LocalPopupMaterialBlur
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Link
-import io.github.suqi8.coui.kmp.icon.extended.More
 import io.github.suqi8.coui.kmp.icon.extended.Notes
 import io.github.suqi8.coui.kmp.icon.extended.NotesFill
+import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.Tune
-import io.github.suqi8.coui.kmp.shader.isRuntimeShaderSupported
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -218,48 +215,36 @@ fun AdbxApp() {
         }
     }
 
-    val pageColor = COUITheme.colorScheme.backgroundWithCard
-    // ① 解决的真实场景与版本边界：本工程 minSdk=30，而 coui-blur 的 RuntimeShader 毛玻璃仅在
-    //    Android 13 (API 33+) 可用；FloatingNavigationBar 一旦读到非空的 LocalMaterialBackdrop
-    //    就会把自身底色置为 Transparent 交由 backdrop 绘制。
-    // ② 防御边界：仅在 isRuntimeShaderSupported() 为 true 时才创建 LayerBackdrop（使用默认单次录制
-    //    onDraw + backgroundColor 铺底，避免每帧双倍绘制并防止透明边缘色块）并注入 LocalMaterialBackdrop；
-    //    API 30~32 完全跳过 coui-blur 类加载与离屏图层录制，LocalMaterialBackdrop 保持 null，
-    //    自动触发 FloatingNavigationBar 内置兜底逻辑回退为不透明 ?couiColorBar。
-    val blurSupported = remember { isRuntimeShaderSupported() }
-    val pageBackdrop = if (blurSupported) {
-        rememberLayerBackdrop(backgroundColor = pageColor)
+    val colors = COUITheme.colorScheme
+    val pageColor = colors.backgroundWithCard
+    val pageBackdrop = rememberPageBackdrop()
+    val materialBackdrop = rememberMaterialBackdropProvider(pageBackdrop)
+    val popupBlur = rememberPopupMaterialBlur(pageBackdrop)
+
+    // 顶栏接入 COUI 17 凝光渐进模糊：有 backdrop 时顶栏自身透明并抑制分割线，由 TopAppBarGlow 随滚动淡入；
+    // 无 backdrop（API 30~32 降级）时保持实色背景并恢复默认分割线行为。
+    val topBarColor = if (pageBackdrop != null) Color.Transparent else pageColor
+    val topBarGlow: (@Composable BoxScope.() -> Unit)? = if (pageBackdrop != null) {
+        {
+            TopAppBarGlow(
+                backdrop = pageBackdrop,
+                scrollOffsetPx = { scrollBehavior.state.glowScrollOffsetPx },
+                isDark = colors.isDark,
+                baseColor = pageColor,
+                enabled = true,
+            )
+        }
     } else {
         null
     }
-    val bottomBarBackdropProvider = remember(pageBackdrop) {
-        pageBackdrop?.let { backdrop ->
-            object : MaterialBackdropProvider {
-                override fun materialBackdrop(spec: MaterialBackdropSpec, shape: Shape): Modifier =
-                    Modifier.couiViewBlur(
-                        backdrop = backdrop,
-                        style = spec.toViewBlurStyle(),
-                        shape = shape,
-                    )
-
-                override fun animatedMaterialBackdrop(spec: () -> MaterialBackdropSpec, shape: Shape): Modifier =
-                    Modifier.couiViewBlur(
-                        backdrop = backdrop,
-                        style = { spec().toViewBlurStyle() },
-                        shape = shape,
-                    )
-            }
-        }
-    }
 
     Scaffold(
-        modifier = Modifier
-            .fillMaxSize()
-            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = Modifier.fillMaxSize(),
         containerColor = pageColor,
         topBar = {
             TopAppBar(
                 title = TAB_TITLES[selectedTab],
+                color = topBarColor,
                 subtitle = when {
                     selectedTab == 0 && !liveState.hookAlive -> "模块未激活 · 需重启生效"
                     selectedTab == 0 && liveState.primaryAddress.isNotBlank() -> liveState.primaryAddress
@@ -270,17 +255,18 @@ fun AdbxApp() {
                     else -> "ADB Tool"
                 },
                 scrollBehavior = scrollBehavior,
+                glow = topBarGlow,
                 actions = {
                     IconButton(
                         onClick = {
                             refreshAll(withPing = true, forceRootProbe = true)
                             showTip("状态已刷新")
                         },
-                        modifier = Modifier.padding(end = 8.dp),
                     ) {
                         Icon(
-                            imageVector = COUIIcons.More,
+                            imageVector = COUIIcons.Refresh,
                             contentDescription = "刷新",
+                            tint = colors.labelPrimary,
                         )
                     }
                 },
@@ -288,34 +274,27 @@ fun AdbxApp() {
         },
         bottomBar = {
             // 录制层（content 上的 layerBackdrop）与采样方（bottomBar）严格分离为兄弟节点，避免自采样闪烁。
-            // FloatingNavigationBarScrim 置于正文之上、胶囊之下，为手势导航区提供 COUI 17 底部渐变淡出。
-            CompositionLocalProvider(LocalMaterialBackdrop provides bottomBarBackdropProvider) {
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    FloatingNavigationBarScrim(
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                        color = pageColor,
+            CompositionLocalProvider(LocalMaterialBackdrop provides materialBackdrop) {
+                FloatingNavigationBar {
+                    FloatingNavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = COUIIcons.Tune,
+                        label = TAB_TITLES[0],
                     )
-                    FloatingNavigationBar {
-                        FloatingNavigationBarItem(
-                            selected = selectedTab == 0,
-                            onClick = { selectedTab = 0 },
-                            icon = COUIIcons.Tune,
-                            label = TAB_TITLES[0],
-                        )
-                        FloatingNavigationBarItem(
-                            selected = selectedTab == 1,
-                            onClick = { selectedTab = 1 },
-                            icon = COUIIcons.Link,
-                            label = TAB_TITLES[1],
-                        )
-                        FloatingNavigationBarItem(
-                            selected = selectedTab == 2,
-                            onClick = { selectedTab = 2 },
-                            icon = COUIIcons.Notes,
-                            selectedIcon = COUIIcons.NotesFill,
-                            label = TAB_TITLES[2],
-                        )
-                    }
+                    FloatingNavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = COUIIcons.Link,
+                        label = TAB_TITLES[1],
+                    )
+                    FloatingNavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = COUIIcons.Notes,
+                        selectedIcon = COUIIcons.NotesFill,
+                        label = TAB_TITLES[2],
+                    )
                 }
             }
         },
@@ -323,103 +302,114 @@ fun AdbxApp() {
             SnackbarHost(state = snackbarHostState)
         },
     ) { innerPadding ->
+        val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val pagePadding = remember(innerPadding, navBottom) {
+            PageContentPadding(innerPadding, navBottom)
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .then(if (pageBackdrop != null) Modifier.layerBackdrop(pageBackdrop) else Modifier),
         ) {
-            when (selectedTab) {
-                0 -> ControlTab(
-                    contentPadding = innerPadding,
-                    config = config,
-                    liveState = liveState,
-                    busy = busy,
-                    onUpdateConfig = ::updateConfig,
-                    onToggleWirelessAdb = { target ->
-                        scope.launch {
-                            busy = true
-                            val ok = AdbRepository.setWirelessAdb(context, target, source = "adb_tool_ui")
-                            busy = false
-                            if (ok) {
-                                showTip(if (target) "已开启无线调试" else "已关闭无线调试")
-                                pendingAutoCopyOnPortReady = target && config.autoCopyAddress
-                                refreshAll(withPing = false, autoCopyIfConfigured = target)
-                            } else {
-                                pendingAutoCopyOnPortReady = false
-                                showTip("切换失败，请确认已在 LSPosed 启用 ADB Tool 并重启")
+            // 向正文子树注入弹窗与下拉菜单的 COUI 17 毛玻璃材质（OverlayDialog / OverlayDropdownPreference 自动生效）。
+            CompositionLocalProvider(
+                LocalPopupMaterialBlur provides popupBlur,
+                LocalPanelMaterialBlur provides popupBlur,
+            ) {
+                when (selectedTab) {
+                    0 -> ControlTab(
+                        contentPadding = pagePadding,
+                        scrollBehavior = scrollBehavior,
+                        config = config,
+                        liveState = liveState,
+                        busy = busy,
+                        onUpdateConfig = ::updateConfig,
+                        onToggleWirelessAdb = { target ->
+                            scope.launch {
+                                busy = true
+                                val ok = AdbRepository.setWirelessAdb(context, target, source = "adb_tool_ui")
+                                busy = false
+                                if (ok) {
+                                    showTip(if (target) "已开启无线调试" else "已关闭无线调试")
+                                    pendingAutoCopyOnPortReady = target && config.autoCopyAddress
+                                    refreshAll(withPing = false, autoCopyIfConfigured = target)
+                                } else {
+                                    pendingAutoCopyOnPortReady = false
+                                    showTip("切换失败，请确认已在 LSPosed 启用 ADB Tool 并重启")
+                                    refreshAll(withPing = false)
+                                }
+                            }
+                        },
+                        onToggleFixedTcp = { target ->
+                            scope.launch {
+                                busy = true
+                                showTip(if (target) "正在切换至固定 TCP:${config.fixedTcpPort}（adbd 将短暂重启）" else "正在关闭固定 TCP 模式…")
+                                val ok = if (target) {
+                                    AdbRepository.enableFixedTcpPort(config.fixedTcpPort)
+                                } else {
+                                    AdbRepository.disableFixedTcpPort(liveState.fixedTcpPort ?: config.fixedTcpPort)
+                                }
+                                busy = false
+                                showTip(
+                                    when {
+                                        target && ok -> "固定 TCP 端口 ${config.fixedTcpPort} 已生效"
+                                        target -> "开启固定 TCP 失败（需 Root 权限）"
+                                        ok -> "已关闭固定 TCP，切回 TLS 模式"
+                                        else -> "关闭固定 TCP 失败"
+                                    },
+                                )
+                                refreshAll(withPing = false, forceRootProbe = true, autoCopyIfConfigured = target && ok)
+                            }
+                        },
+                        onPingHook = {
+                            scope.launch {
+                                val ok = AdbRepository.pingHook(context)
                                 refreshAll(withPing = false)
+                                showTip(if (ok) "system_server API 102 Hook 实时心跳正常" else "未收到 Hook 响应，请在 LSPosed 启用 ADB Tool 并重启")
                             }
-                        }
-                    },
-                    onToggleFixedTcp = { target ->
-                        scope.launch {
-                            busy = true
-                            showTip(if (target) "正在切换至固定 TCP:${config.fixedTcpPort}（adbd 将短暂重启）" else "正在关闭固定 TCP 模式…")
-                            val ok = if (target) {
-                                AdbRepository.enableFixedTcpPort(config.fixedTcpPort)
-                            } else {
-                                AdbRepository.disableFixedTcpPort(liveState.fixedTcpPort ?: config.fixedTcpPort)
+                        },
+                        onRecheckRoot = {
+                            scope.launch {
+                                refreshAll(withPing = false, forceRootProbe = true)
+                                val granted = AdbRepository.inspectLiveState(context, forceRootProbe = false).hasRoot
+                                showTip(if (granted) "已检测到 Root 权限，固定 TCP 端口已解锁" else "仍未获取到 Root 权限，固定 TCP 相关设置保持禁用")
                             }
-                            busy = false
-                            showTip(
-                                when {
-                                    target && ok -> "固定 TCP 端口 ${config.fixedTcpPort} 已生效"
-                                    target -> "开启固定 TCP 失败（需 Root 权限）"
-                                    ok -> "已关闭固定 TCP，切回 TLS 模式"
-                                    else -> "关闭固定 TCP 失败"
-                                },
-                            )
-                            refreshAll(withPing = false, forceRootProbe = true, autoCopyIfConfigured = target && ok)
-                        }
-                    },
-                    onPingHook = {
-                        scope.launch {
-                            val ok = AdbRepository.pingHook(context)
-                            refreshAll(withPing = false)
-                            showTip(if (ok) "system_server API 102 Hook 实时心跳正常" else "未收到 Hook 响应，请在 LSPosed 启用 ADB Tool 并重启")
-                        }
-                    },
-                    onRecheckRoot = {
-                        scope.launch {
-                            refreshAll(withPing = false, forceRootProbe = true)
-                            val granted = AdbRepository.inspectLiveState(context, forceRootProbe = false).hasRoot
-                            showTip(if (granted) "已检测到 Root 权限，固定 TCP 端口已解锁" else "仍未获取到 Root 权限，固定 TCP 相关设置保持禁用")
-                        }
-                    },
-                    onCopy = ::copyText,
-                )
-                1 -> AutomationTab(
-                    contentPadding = innerPadding,
-                    config = config,
-                    liveState = liveState,
-                    onUpdateConfig = ::updateConfig,
-                    onCopy = ::copyText,
-                    onShowTip = ::showTip,
-                    onAfterTestBroadcast = { refreshAll(withPing = false) },
-                )
-                else -> LogsTab(
-                    contentPadding = innerPadding,
-                    events = liveState.recentEvents,
-                    hookAlive = liveState.hookAlive,
-                    onRefresh = { refreshAll(withPing = true) },
-                    onClear = {
-                        scope.launch {
-                            AdbRepository.clearEvents(context)
-                            refreshAll(withPing = false)
-                            showTip("已清空拦截日志")
-                        }
-                    },
-                    onCopyAll = { text -> copyText("ADB Tool 日志", text, "已复制全部日志") },
-                )
+                        },
+                        onCopy = ::copyText,
+                    )
+                    1 -> AutomationTab(
+                        contentPadding = pagePadding,
+                        scrollBehavior = scrollBehavior,
+                        config = config,
+                        liveState = liveState,
+                        onUpdateConfig = ::updateConfig,
+                        onCopy = ::copyText,
+                        onShowTip = ::showTip,
+                        onAfterTestBroadcast = { refreshAll(withPing = false) },
+                    )
+                    else -> LogsTab(
+                        contentPadding = pagePadding,
+                        scrollBehavior = scrollBehavior,
+                        events = liveState.recentEvents,
+                        hookAlive = liveState.hookAlive,
+                        onRefresh = { refreshAll(withPing = true) },
+                        onClear = {
+                            scope.launch {
+                                AdbRepository.clearEvents(context)
+                                refreshAll(withPing = false)
+                                showTip("已清空拦截日志")
+                            }
+                        },
+                        onCopyAll = { text -> copyText("ADB Tool 日志", text, "已复制全部日志") },
+                    )
+                }
             }
+            // 按 COUI 17 规范将底部渐变淡出层放在 pageBackdrop 录制容器内（正文之上、悬浮底栏之下），
+            // 使底栏胶囊采样到柔和淡向页面底色的背景并弱化手势导航区穿透干扰。
+            FloatingNavigationBarScrim(
+                modifier = Modifier.align(Alignment.BottomCenter),
+                color = pageColor,
+            )
         }
     }
 }
-
-private fun MaterialBackdropSpec.toViewBlurStyle(): ViewBlurStyle = ViewBlurStyle(
-    blurRadiusPx = blurRadiusPx,
-    layer1 = layer1,
-    mode1 = mode1,
-    layer2 = layer2,
-    mode2 = mode2,
-)

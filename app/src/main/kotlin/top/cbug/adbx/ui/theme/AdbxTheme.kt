@@ -14,7 +14,8 @@ fun AdbxTheme(
     content: @Composable () -> Unit,
 ) {
     val controller = remember {
-        ThemeController(ColorSchemeMode.System)
+        // darkStyle = null 自动跟随 ColorOS 系统深色样式（增强 / 适中 / 柔和）
+        ThemeController(ColorSchemeMode.System, darkStyle = null)
     }
     COUITheme(
         controller = controller,
