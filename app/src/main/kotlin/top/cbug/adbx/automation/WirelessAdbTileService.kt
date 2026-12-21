@@ -45,12 +45,16 @@ class WirelessAdbTileService : TileService() {
         val state = AdbRepository.inspectLiveState(applicationContext, withPing = false)
         withContext(Dispatchers.Main) {
             val tile = qsTile ?: return@withContext
-            val active = state.wirelessTlsEnabled || state.fixedTcpPort != null
-            tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            val active = state.wirelessTlsEnabled
+            tile.state = when {
+                !state.hookAlive -> Tile.STATE_UNAVAILABLE
+                active -> Tile.STATE_ACTIVE
+                else -> Tile.STATE_INACTIVE
+            }
             tile.label = "无线调试"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 tile.subtitle = when {
-                    state.fixedTcpPort != null -> "TCP:${state.fixedTcpPort}"
+                    !state.hookAlive -> "未激活"
                     state.tlsPort != null -> "TLS:${state.tlsPort}"
                     active -> "已开启"
                     else -> "已关闭"

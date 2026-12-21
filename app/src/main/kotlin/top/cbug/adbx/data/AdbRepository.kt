@@ -14,37 +14,51 @@ import top.cbug.adbx.core.GuardEvent
 import top.cbug.adbx.core.HookStateSnapshot
 
 /**
- * UI 与快捷磁贴共用的完整实时状态模型（全程零 Root 即可读取）。
+ * UI 与快捷磁贴共用的完整实时状态模型。
  */
 data class LiveAdbState(
+    val hasRoot: Boolean = false,
     val hookAlive: Boolean = false,
     val hookPingVerified: Boolean = false,
     val hookState: HookStateSnapshot = HookStateSnapshot(),
+    /** 权威无线调试（TLS）开关：Settings.Global.adb_wifi_enabled == 1 */
     val wirelessTlsEnabled: Boolean = false,
+    /** 实时 TLS 端口（仅当无线调试开启且经 Hook 或 ss 实测获得） */
     val tlsPort: Int? = null,
+    /** 固定 TCP 端口（仅当经 Root + ss -tlnp 实测验证正在 LISTEN 才非空） */
     val fixedTcpPort: Int? = null,
+    val fixedTcpVerified: Boolean = false,
+    /** 原始 service.adb.tcp.port 属性值（仅供诊断，不代表一定在监听） */
+    val rawTcpPropPort: Int? = null,
     val lanIp: String = "",
     val wifiSsid: String = "",
     val recentEvents: List<GuardEvent> = emptyList(),
 ) {
-    /** 优先展示固定 TCP 端口（若已开启），否则展示实时 TLS 端口 */
-    val preferredConnectPort: Int?
-        get() = fixedTcpPort ?: tlsPort
+    /**
+     * 主连接端口优先展示原生无线调试（TLS）实时端口；
+     * 仅当 TLS 未开或端口暂未取得、且固定 TCP 经实测监听中时，才回退展示固定 TCP 端口。
+     */
+    val primaryPort: Int?
+        get() = tlsPort ?: fixedTcpPort
 
-    val preferredConnectAddress: String
+    val primaryAddress: String
         get() {
-            val port = preferredConnectPort ?: return ""
+            val port = primaryPort ?: return ""
             return if (lanIp.isNotBlank()) "$lanIp:$port" else ""
         }
+
+    val isPrimaryFromFixedTcp: Boolean
+        get() = tlsPort == null && fixedTcpPort != null
 }
 
 /**
  * ADB Tool 单一权威数据仓库。
  *
- * 架构边界：
- * - 所有常规能力（读取/保存配置、心跳检测、开关无线调试、查看/清空日志、读取 TLS/TCP 端口与 LAN IP）
- *   完全免 Root，直连 `system_server` API 102 Hook（signature 权限保护）；
- * - 仅「开启/关闭固定 TCP 端口」按需使用 Root（受 Android 15 SELinux `adbd_config_prop` neverallow 限制）。
+ * 权限分工：
+ * - 核心能力（配置读写、开关无线调试、锁屏防关闭/延迟关闭、心跳检测、日志、TLS 端口与 LAN IP）
+ *   完全免 Root，直连 `system_server` API 102 Hook；
+ * - 固定 TCP 端口（切换 `service.adb.tcp.port` + `ss -tlnp` 监听校验）依赖 Root，
+ *   无 Root 时相关设置项置灰不可用。
  */
 object AdbRepository {
 
@@ -63,10 +77,6 @@ object AdbRepository {
         return AdbxConfig.decode(localRaw)
     }
 
-    /**
-     * 通过 signature 权限广播直达 `system_server` 保存配置（零 Root、1ms 生效）。
-     * 返回 true 表示 `system_server` 已回写 Settings.Global 并确认一致。
-     */
     suspend fun saveConfig(context: Context, config: AdbxConfig): Boolean = withContext(Dispatchers.IO) {
         val normalized = config.normalized()
         val encoded = normalized.encode()
@@ -113,9 +123,6 @@ object AdbRepository {
         Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
     }.getOrDefault(false)
 
-    /**
-     * 向 system_server 发送一次性随机数 Ping 并等待回显，实测 API 102 Hook 是否在线响应。
-     */
     suspend fun pingHook(context: Context): Boolean = withContext(Dispatchers.IO) {
         val nonce = UUID.randomUUID().toString().take(8)
         runCatching {
@@ -135,48 +142,64 @@ object AdbRepository {
         false
     }
 
-    /**
-     * 零 Root 全量实时探测：Hook 存活、TLS 开关与端口、固定 TCP 属性、LAN IP、Wi-Fi SSID 与日志。
-     */
-    suspend fun inspectLiveState(context: Context, withPing: Boolean = false): LiveAdbState =
-        withContext(Dispatchers.IO) {
-            val pingOk = if (withPing) pingHook(context) else false
-            val hookSnap = readHookState(context)
-            val hookAlive = hookSnap.isAliveForBoot(BootId.current())
+    suspend fun inspectLiveState(
+        context: Context,
+        withPing: Boolean = false,
+        forceRootProbe: Boolean = false,
+    ): LiveAdbState = withContext(Dispatchers.IO) {
+        val hasRoot = RootShell.hasRoot(forceRefresh = forceRootProbe)
+        val pingOk = if (withPing) pingHook(context) else false
+        val hookSnap = readHookState(context)
+        val hookAlive = hookSnap.isAliveForBoot(BootId.current())
 
-            val tlsEnabled = isWirelessAdbEnabled(context)
-            // 非 Root 直接 getprop 读取 service.adb.tcp.port（adbd_config_prop 允许普通进程读）
-            val tcpPropRaw = RootShell.execSh("getprop service.adb.tcp.port", 1_500L).output
-            val tcpPropPort = AdbInspector.parseValidPortProp(tcpPropRaw)
+        val tlsEnabled = isWirelessAdbEnabled(context)
+        val tcpPropRaw = RootShell.execSh("getprop service.adb.tcp.port", 1_500L).output
+        val tcpPropPort = AdbInspector.parseValidPortProp(tcpPropRaw)
 
-            val resolved = AdbInspector.resolveLivePorts(
-                tlsEnabled = tlsEnabled,
-                hookTlsPort = if (hookAlive) hookSnap.liveTlsPort else 0,
-                tcpPropPort = tcpPropPort,
-                adbdListeningPorts = emptyList(),
-            )
-
-            LiveAdbState(
-                hookAlive = hookAlive,
-                hookPingVerified = pingOk || (hookAlive && hookSnap.lastPingNonce.isNotBlank()),
-                hookState = hookSnap,
-                wirelessTlsEnabled = tlsEnabled,
-                tlsPort = resolved.tlsPort,
-                fixedTcpPort = resolved.tcpPort,
-                lanIp = AdbInspector.getWifiLanIp(context),
-                wifiSsid = AdbInspector.getConnectedWifiSsid(context),
-                recentEvents = readEvents(context),
-            )
+        // 仅在拥有 Root 时用 ss -tlnp 实测 adbd 正在 LISTEN 的端口真值；
+        // 无 Root 时 hasSocketTruth=false，绝不把可能残留的 service.adb.tcp.port 渲染为“固定 TCP 运行中”。
+        val ssResult = if (hasRoot) {
+            RootShell.execSu("ss -tlnp 2>/dev/null | grep adbd", 2_000L)
+        } else {
+            null
         }
+        val listeningPorts = if (ssResult != null && ssResult.isSuccess) {
+            AdbInspector.parseAdbdListeningPorts(ssResult.output)
+        } else {
+            emptyList()
+        }
+        val hasSocketTruth = ssResult != null && (ssResult.exitCode == 0 || ssResult.exitCode == 1)
 
-    /**
-     * 开关无线调试（TLS）：通过 signature 权限广播直达 `system_server`，零 Root、自动走 bypass。
-     */
+        val resolved = AdbInspector.resolveLivePorts(
+            tlsEnabled = tlsEnabled,
+            hookTlsPort = if (hookAlive) hookSnap.liveTlsPort else 0,
+            tcpPropPort = tcpPropPort,
+            adbdListeningPorts = listeningPorts,
+            hasSocketTruth = hasSocketTruth,
+        )
+
+        LiveAdbState(
+            hasRoot = hasRoot,
+            hookAlive = hookAlive,
+            hookPingVerified = pingOk || (hookAlive && hookSnap.lastPingNonce.isNotBlank()),
+            hookState = hookSnap,
+            wirelessTlsEnabled = tlsEnabled,
+            tlsPort = resolved.tlsPort,
+            fixedTcpPort = resolved.tcpPort,
+            fixedTcpVerified = resolved.tcpListeningVerified,
+            rawTcpPropPort = resolved.tcpPropPort,
+            lanIp = AdbInspector.getWifiLanIp(context),
+            wifiSsid = AdbInspector.getConnectedWifiSsid(context),
+            recentEvents = readEvents(context),
+        )
+    }
+
     suspend fun setWirelessAdb(
         context: Context,
         enabled: Boolean,
         source: String = "adb_tool_ui",
     ): Boolean = withContext(Dispatchers.IO) {
+        if (!isHookAliveNow(context)) return@withContext false
         runCatching {
             context.sendBroadcast(
                 Intent(AdbxContract.ACTION_INTERNAL_SET_WIRELESS)
@@ -192,11 +215,6 @@ object AdbRepository {
         false
     }
 
-    /**
-     * 开启固定 TCP 端口模式（按需请求 Root）。
-     * Android 15 SELinux 限制 system_server 无法写入 service.adb.tcp.port (adbd_config_prop)，
-     * 因此本操作按需调用 su 修改属性并重启 adbd，并用 ss -tlnp 与 getprop 双重校验结果。
-     */
     suspend fun enableFixedTcpPort(port: Int): Boolean = withContext(Dispatchers.IO) {
         if (port !in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) return@withContext false
         if (!RootShell.hasRoot(forceRefresh = true)) return@withContext false
@@ -220,9 +238,6 @@ object AdbRepository {
         false
     }
 
-    /**
-     * 关闭固定 TCP 端口模式，切回纯 TLS 无线调试（按需请求 Root）。
-     */
     suspend fun disableFixedTcpPort(previousPort: Int? = null): Boolean = withContext(Dispatchers.IO) {
         if (!RootShell.hasRoot(forceRefresh = true)) return@withContext false
 

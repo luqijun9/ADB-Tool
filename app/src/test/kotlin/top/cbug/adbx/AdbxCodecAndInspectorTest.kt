@@ -102,15 +102,40 @@ class AdbxCodecAndInspectorTest {
         assertTrue(dual.tcpListeningVerified)
         assertEquals(33163, dual.tlsPort)
 
-        // 当 TLS 开关关闭时，绝不误报旧的 TLS 端口，但仍正确显示固定 TCP 端口
+        // 当 TLS 开关关闭时，绝不误报旧的 TLS 端口，但仍正确显示经实测监听的固定 TCP 端口
         val tcpOnly = AdbInspector.resolveLivePorts(
             tlsEnabled = false,
             hookTlsPort = 33163,
             tcpPropPort = 5555,
             adbdListeningPorts = listOf(5555),
+            hasSocketTruth = true,
         )
         assertNull(tcpOnly.tlsPort)
         assertEquals(5555, tcpOnly.tcpPort)
         assertTrue(tcpOnly.tcpListeningVerified)
+
+        // 无 Root（hasSocketTruth=false）时，即使 service.adb.tcp.port 残留 5555，也绝不虚报为固定 TCP 运行中
+        val noRootStaleProp = AdbInspector.resolveLivePorts(
+            tlsEnabled = true,
+            hookTlsPort = 34567,
+            tcpPropPort = 5555,
+            adbdListeningPorts = emptyList(),
+            hasSocketTruth = false,
+        )
+        assertNull(noRootStaleProp.tcpPort)
+        assertFalse(noRootStaleProp.tcpListeningVerified)
+        assertEquals(5555, noRootStaleProp.tcpPropPort)
+        assertEquals(34567, noRootStaleProp.tlsPort)
+
+        // 有 Root 且 ss 实测 adbd 未监听 5555：即使 prop 为 5555 也不虚报
+        val stalePropWithRoot = AdbInspector.resolveLivePorts(
+            tlsEnabled = false,
+            hookTlsPort = 0,
+            tcpPropPort = 5555,
+            adbdListeningPorts = emptyList(),
+            hasSocketTruth = true,
+        )
+        assertNull(stalePropWithRoot.tcpPort)
+        assertFalse(stalePropWithRoot.tcpListeningVerified)
     }
 }

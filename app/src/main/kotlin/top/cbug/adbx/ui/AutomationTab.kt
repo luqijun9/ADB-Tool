@@ -166,7 +166,8 @@ fun AutomationTab(
                 SwitchPreference(
                     title = "允许外部广播控制",
                     summary = "直连 system_server（发给包名 android）：零 Root、即使 ADB Tool 彻底关闭或被冻结也能即时响应",
-                    checked = config.broadcastControlEnabled,
+                    checked = liveState.hookAlive && config.broadcastControlEnabled,
+                    enabled = liveState.hookAlive,
                     onCheckedChange = { checked ->
                         onUpdateConfig { it.copy(broadcastControlEnabled = checked) }
                     },
@@ -179,6 +180,7 @@ fun AutomationTab(
                     } else {
                         "已启用密钥校验：发送广播时需附带字符串 extra token"
                     },
+                    enabled = liveState.hookAlive,
                     endActions = {
                         Text(
                             text = if (config.broadcastToken.isBlank()) "免校验" else "已设置",
@@ -186,7 +188,11 @@ fun AutomationTab(
                             fontSize = 14.sp,
                         )
                     },
-                    onClick = { showTokenDialog = true },
+                    onClick = if (liveState.hookAlive) {
+                        { showTokenDialog = true }
+                    } else {
+                        null
+                    },
                 )
             }
         }
@@ -262,8 +268,12 @@ fun AutomationTab(
                             onClick = { onCopy("Broadcast Action", doc.action, "已复制：${doc.action}") },
                             modifier = Modifier.weight(1f),
                         )
+                        val isFixedTcpAction = doc.action == AdbxContract.ACTION_ENABLE_FIXED_TCP ||
+                            doc.action == AdbxContract.ACTION_DISABLE_FIXED_TCP
+                        val canTest = if (isFixedTcpAction) liveState.hasRoot else liveState.hookAlive
                         TextButton(
                             text = "本机测试",
+                            enabled = canTest,
                             onClick = {
                                 if (!config.broadcastControlEnabled) {
                                     onShowTip("请先开启「允许外部广播控制」")

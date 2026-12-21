@@ -11,11 +11,11 @@ import java.net.Inet4Address
 /**
  * 纯函数优先的 ADB 端口与网络状态解析器。
  *
- * 与旧版不同，不依赖在 Android 15 Realme UI 上已不存在的 `dumpsys adb` tls_port 文本，
- * 而是结合：
- * 1. `system_server` AdbService.getAdbWirelessPort() 发布的实时 TLS 端口；
- * 2. `ss -tlnp` 实测 `adbd` 进程真正 LISTEN 中的 TCP 端口集合；
- * 3. `getprop service.adb.tcp.port` 固定端口属性。
+ * 状态真实性铁律：
+ * 1. 无线调试（TLS）端口只采信 `system_server` Hook 上报的实时端口，或经 Root `ss -tlnp`
+ *    实测 `adbd` 正在 LISTEN 的端口；未激活且无 Root 时返回 null，绝不拿其他属性凑数。
+ * 2. 固定 TCP 端口只有在经过真实监听验证（`socketVerified == true` 且 `tcpPropPort in adbdListeningPorts`）
+ *    时才认定为“固定 TCP 运行中”；绝不盲信可能残留的 `getprop service.adb.tcp.port`。
  */
 object AdbInspector {
 
@@ -23,6 +23,7 @@ object AdbInspector {
         val tlsPort: Int?,
         val tcpPort: Int?,
         val tcpListeningVerified: Boolean,
+        val tcpPropPort: Int?,
         val allAdbdPorts: List<Int>,
     )
 
@@ -30,9 +31,6 @@ object AdbInspector {
 
     /**
      * 解析 `ss -tlnp | grep adbd` 输出，提取 adbd 实际正在 LISTEN 的合法端口号。
-     * 示例行：
-     *   LISTEN 0 4 *:5555 *:* users:(("adbd",pid=28042,fd=15))
-     *   LISTEN 0 4 :::33163 :::* users:(("adbd",pid=28042,fd=24))
      */
     fun parseAdbdListeningPorts(ssOutput: String): List<Int> {
         if (ssOutput.isBlank()) return emptyList()
@@ -58,22 +56,20 @@ object AdbInspector {
     }
 
     /**
-     * 综合 TLS 开关、Hook 端口、TCP 属性与 adbd 真实监听端口，得出唯一无歧义的端口状态。
+     * 综合 TLS 开关、Hook 端口、TCP 属性与 adbd 真实监听端口，得出准确无虚报的端口状态。
+     *
+     * @param hasSocketTruth 是否通过 Root `ss -tlnp` 成功采集到了实时监听端口真值。
+     *   当 `hasSocketTruth == false`（如无 Root）时，绝不把未验证的 `tcpPropPort` 当成正在监听的固定 TCP。
      */
     fun resolveLivePorts(
         tlsEnabled: Boolean,
         hookTlsPort: Int,
         tcpPropPort: Int?,
         adbdListeningPorts: List<Int>,
+        hasSocketTruth: Boolean = adbdListeningPorts.isNotEmpty(),
     ): ResolvedPorts {
-        val hasSocketTruth = adbdListeningPorts.isNotEmpty()
-
-        val verifiedTcp = tcpPropPort != null && (!hasSocketTruth || tcpPropPort in adbdListeningPorts)
-        val effectiveTcpPort = if (tcpPropPort != null && (!hasSocketTruth || verifiedTcp)) {
-            tcpPropPort
-        } else {
-            null
-        }
+        val verifiedTcp = hasSocketTruth && tcpPropPort != null && tcpPropPort in adbdListeningPorts
+        val effectiveTcpPort = if (verifiedTcp) tcpPropPort else null
 
         val effectiveTlsPort = if (!tlsEnabled) {
             null
@@ -89,15 +85,16 @@ object AdbInspector {
         return ResolvedPorts(
             tlsPort = effectiveTlsPort,
             tcpPort = effectiveTcpPort,
-            tcpListeningVerified = tcpPropPort != null && hasSocketTruth && tcpPropPort in adbdListeningPorts,
+            tcpListeningVerified = verifiedTcp,
+            tcpPropPort = tcpPropPort,
             allAdbdPorts = adbdListeningPorts,
         )
     }
 
     /**
      * 通过官方 ConnectivityManager.LinkProperties 读取当前 Wi-Fi 的局域网 IPv4 地址。
-     * 无需 Root、无需正则解析 ip/ifconfig，耗时 <1ms。
      */
+    @Suppress("DEPRECATION")
     fun getWifiLanIp(context: Context): String {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return ""
         val networks = runCatching {
@@ -120,7 +117,7 @@ object AdbInspector {
     }
 
     /**
-     * 获取当前真正已连接的 Wi-Fi SSID；未连接时严格返回空字符串，绝不用附近扫描列表冒充。
+     * 获取当前真正已连接的 Wi-Fi SSID；未连接时严格返回空字符串。
      */
     @Suppress("DEPRECATION")
     fun getConnectedWifiSsid(context: Context): String {

@@ -8,7 +8,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
@@ -74,13 +73,21 @@ fun AdbxApp() {
         showTip(feedback)
     }
 
-    fun refreshAll(withPing: Boolean = false, autoCopyIfConfigured: Boolean = false) {
+    fun refreshAll(
+        withPing: Boolean = false,
+        forceRootProbe: Boolean = false,
+        autoCopyIfConfigured: Boolean = false,
+    ) {
         scope.launch {
             config = AdbRepository.loadConfig(context)
-            val state = AdbRepository.inspectLiveState(context, withPing = withPing)
+            val state = AdbRepository.inspectLiveState(
+                context = context,
+                withPing = withPing,
+                forceRootProbe = forceRootProbe,
+            )
             liveState = state
-            if (autoCopyIfConfigured && config.autoCopyAddress && state.preferredConnectAddress.isNotBlank()) {
-                copyText("ADB 地址", state.preferredConnectAddress, "已自动复制：${state.preferredConnectAddress}")
+            if (autoCopyIfConfigured && config.autoCopyAddress && state.primaryAddress.isNotBlank()) {
+                copyText("ADB 地址", state.primaryAddress, "已自动复制：${state.primaryAddress}")
             }
         }
     }
@@ -97,23 +104,20 @@ fun AdbxApp() {
         }
     }
 
-    // 首次启动时执行带心跳的完整刷新
     LaunchedEffect(Unit) {
-        refreshAll(withPing = true)
+        refreshAll(withPing = true, forceRootProbe = false)
     }
 
-    // 回到前台时刷新实时状态
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                refreshAll(withPing = true)
+                refreshAll(withPing = true, forceRootProbe = true)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 实时订阅 Settings.Global 变更（adb_wifi_enabled / hook 状态 / 拦截日志），告别定时轮询
     DisposableEffect(context) {
         val handler = Handler(Looper.getMainLooper())
         val contentObserver = object : ContentObserver(handler) {
@@ -144,9 +148,10 @@ fun AdbxApp() {
             TopAppBar(
                 title = TAB_TITLES[selectedTab],
                 subtitle = when {
-                    selectedTab == 0 && liveState.preferredConnectAddress.isNotBlank() ->
-                        liveState.preferredConnectAddress
+                    selectedTab == 0 && !liveState.hookAlive -> "模块未激活 · 需重启生效"
+                    selectedTab == 0 && liveState.primaryAddress.isNotBlank() -> liveState.primaryAddress
                     selectedTab == 0 && liveState.wirelessTlsEnabled -> "无线调试已开启"
+                    selectedTab == 0 -> "无线调试已关闭"
                     selectedTab == 1 -> "MacroDroid / Tasker 广播与快捷磁贴"
                     selectedTab == 2 -> "共 ${liveState.recentEvents.size} 条系统审计记录"
                     else -> "ADB Tool"
@@ -155,7 +160,7 @@ fun AdbxApp() {
                 actions = {
                     IconButton(
                         onClick = {
-                            refreshAll(withPing = true)
+                            refreshAll(withPing = true, forceRootProbe = true)
                             showTip("状态已刷新")
                         },
                         modifier = Modifier.padding(end = 8.dp),
@@ -207,13 +212,13 @@ fun AdbxApp() {
                     onToggleWirelessAdb = { target ->
                         scope.launch {
                             busy = true
-                            val ok = AdbRepository.setWirelessAdb(context, target, source = "adbx_ui")
+                            val ok = AdbRepository.setWirelessAdb(context, target, source = "adb_tool_ui")
                             busy = false
                             if (ok) {
                                 showTip(if (target) "已开启无线调试" else "已关闭无线调试")
                                 refreshAll(withPing = false, autoCopyIfConfigured = target)
                             } else {
-                                showTip("切换失败，请确认已在 LSPosed 启用 ADB Tool（system 作用域）并重启")
+                                showTip("切换失败，请确认已在 LSPosed 启用 ADB Tool 并重启")
                                 refreshAll(withPing = false)
                             }
                         }
@@ -236,7 +241,7 @@ fun AdbxApp() {
                                     else -> "关闭固定 TCP 失败"
                                 },
                             )
-                            refreshAll(withPing = false, autoCopyIfConfigured = target && ok)
+                            refreshAll(withPing = false, forceRootProbe = true, autoCopyIfConfigured = target && ok)
                         }
                     },
                     onPingHook = {
@@ -244,6 +249,13 @@ fun AdbxApp() {
                             val ok = AdbRepository.pingHook(context)
                             refreshAll(withPing = false)
                             showTip(if (ok) "system_server API 102 Hook 实时心跳正常" else "未收到 Hook 响应，请在 LSPosed 启用 ADB Tool 并重启")
+                        }
+                    },
+                    onRecheckRoot = {
+                        scope.launch {
+                            refreshAll(withPing = false, forceRootProbe = true)
+                            val granted = AdbRepository.inspectLiveState(context, forceRootProbe = false).hasRoot
+                            showTip(if (granted) "已检测到 Root 权限，固定 TCP 端口已解锁" else "仍未获取到 Root 权限，固定 TCP 相关设置保持禁用")
                         }
                     },
                     onCopy = ::copyText,
