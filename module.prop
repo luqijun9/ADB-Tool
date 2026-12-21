@@ -1,6 +1,6 @@
-id=top.cbug.adbx
+id=com.adbtool
 name=ADB Tool
 version=v2.1.0
 versionCode=201
-author=cbug
+author=luqijun9
 description=无线调试锁屏防关闭、自定义延迟关闭与 MacroDroid 广播控制（API 102 热重载 + ColorOS COUI）

@@ -1,281 +1,262 @@
-name: Build & Sync
+name: 构建并发布正式版
 
+# 触发说明（参考 WeType-Swipe 发布约定）：
+#   push main：跑单元测试 + 构建 Release APK + 自动发布 GitHub Release。
+#   workflow_dispatch：手动补发，会覆盖同名 tag 的 Release。
+#   tag 使用提交总数 r<count>（如 r24），天然单调递增、无需手动维护版本号；
+#   应用版本号（versionName / versionCode）唯一来源为 app/build.gradle.kts。
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
+    branches:
+      - main
+    # 纯文档改动不触发构建，避免只改 README 也重新发布 Release
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Release 任务不允许并发取消，避免两个 run 同时抢建同名 tag；
+# 连续快速 push 时 GitHub 会排队并仅保留最新一次等待构建。
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
-  debug:
-    name: Debug build
-    runs-on: ubuntu-latest
-    if: "!startsWith(github.ref, 'refs/tags/v')"
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: microsoft
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x gradlew && ./gradlew assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
-
   release:
-    name: Release + Full mirror to Xposed repo
+    name: 测试、构建并发布
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CI_GRADLE_JVMARGS: "-Xms1g -Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8"
+
     steps:
-      - uses: actions/checkout@v4
+      - name: 检出代码
+        uses: actions/checkout@v4
         with:
-          # Need full history and every tag so the changelog step can
-          # diff against the previous v* tag.
+          # 需要完整历史才能计算提交总数与变更日志范围
           fetch-depth: 0
-          fetch-tags: true
-      - uses: actions/setup-java@v4
+
+      - name: 配置 JDK 21
+        uses: actions/setup-java@v4
         with:
-          distribution: microsoft
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
+          distribution: temurin
+          java-version: "21"
 
-      - name: Setup keystore
+      - name: 配置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: never
+
+      - name: 接受 Android SDK 许可并准备 Wrapper
+        shell: bash
         run: |
-          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > adb_x.jks
-            printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=adb_x.jks\n" \
-              "${{ secrets.STOREPASSWORD }}" \
-              "${{ secrets.KEYPASSWORD }}" \
-              "${{ secrets.KEYALIAS }}" > keystore.properties
-          else
-            keytool -genkey -v -keystore adb_x.jks -alias adb_x -keyalg RSA \
-              -keysize 2048 -validity 1 -storepass temp_pass -keypass temp_pass \
-              -dname "CN=CI, OU=ADB_X, O=ADB_X, L=Unknown, ST=Unknown, C=CN"
-            printf "storePassword=temp_pass\nkeyPassword=temp_pass\nkeyAlias=adb_x\nstoreFile=adb_x.jks\n" > keystore.properties
-          fi
+          set -euo pipefail
+          # 仓库在 Windows 上提交，兜底恢复 gradlew 可执行位
+          chmod +x gradlew
+          # 海外 runner 直接走 Gradle 官方源下载更稳定（不影响本地腾讯云镜像配置）
+          sed -i 's|mirrors\.cloud\.tencent\.com/gradle/|services.gradle.org/distributions/|g' \
+            gradle/wrapper/gradle-wrapper.properties
+          # 确保 AGP 9.x 在需要时可自动下载 compileSdk=37 等 SDK 组件
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
-      - name: Build release APK
-        run: chmod +x gradlew && ./gradlew assembleRelease
-
-      - name: Verify version bumped relative to previous tag
+      - name: 计算发布标识与变更日志
+        shell: bash
         env:
-          CURRENT_TAG: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          # Guard against accidentally tagging a release that has
-          # the same manifest versionName as the prior one. Without
-          # this the user could `git tag v1.1.1` on a commit that
-          # never bumped the build.gradle.kts and the CI would
-          # silently publish a duplicate release. We refuse to
-          # build if the manifest versionName didn't move.
-          PREV_TAG=$(git tag --sort=-creatordate \
-            | grep -E '^v[0-9]' \
-            | grep -v "^${CURRENT_TAG}$" \
-            | head -1 || true)
-          CURRENT_NAME=$(awk -F'"' '/versionName/ {print $2; exit}' app/build.gradle.kts)
-          echo "previous tag = ${PREV_TAG:-<none>}"
-          echo "current versionName = $CURRENT_NAME"
-          if [ -n "$PREV_TAG" ]; then
-            PREV_NAME=${PREV_TAG#v}
-            if [ "$PREV_NAME" = "$CURRENT_NAME" ]; then
-              echo "::error::versionName $CURRENT_NAME was already published at tag $PREV_TAG."
-              echo "Run scripts/bump_version.sh to bump the manifest before pushing the next tag."
-              exit 1
+          set -euo pipefail
+
+          head_sha="$(git rev-parse HEAD)"
+          version="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' app/build.gradle.kts | head -n 1 | tr -d '\r')"
+          code="$(sed -n 's/^[[:space:]]*versionCode = \([0-9]*\)/\1/p' app/build.gradle.kts | head -n 1 | tr -d '\r')"
+          test -n "$version"
+          test -n "$code"
+
+          # tag = r<提交总数>；若 force push / rebase 导致同号冲突则追加短 SHA
+          count="$(git rev-list --count "$head_sha")"
+          tag="r${count}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            existing="$(git rev-list -n 1 "refs/tags/${tag}")"
+            if [[ "$existing" != "$head_sha" ]]; then
+              tag="${tag}-$(git rev-parse --short=7 "$head_sha")"
             fi
           fi
 
-      - name: Extract version info
-        id: apk
-        run: |
-          AAPT=$(ls $ANDROID_SDK_ROOT/build-tools/**/aapt2 | tail -1)
-          BADGING=$($AAPT dump badging app/build/outputs/apk/release/app-release.apk | head -1)
-          VERCODE=$(echo "$BADGING" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")
-          VERNAME=$(echo "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
-          # VersionCode must change every release — immutable-release tag
-          # protection blocks reusing a tag. We append the CI run number to
-          # the manifest versionCode so the LSPosed tag stays unique.
-          VERCODE="${VERCODE}${GITHUB_RUN_NUMBER}"
-          echo "versionCode=$VERCODE" >> "$GITHUB_OUTPUT"
-          echo "versionName=$VERNAME" >> "$GITHUB_OUTPUT"
-
-      - name: Drop any existing release for this tag
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          # softprops/action-gh-release refuses to update the
-          # immutable title of an already-published release, so a
-          # re-run for the same tag leaves the prior `name:` stuck
-          # even though we passed the correct template. We delete
-          # any pre-existing release on this tag first; softprops
-          # then re-creates it with the current versionName.
-          set +e
-          gh release delete "$TAG" --yes --repo ${{ github.repository }}
-          echo "deleted any existing release for $TAG (rc=$?)"
-          set -e
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ADB_X v${{ steps.apk.outputs.versionName }}
-          body: |
-            ## ADB_X v${{ steps.apk.outputs.versionName }}
-
-            Xposed module — wireless ADB enhancement.
-
-            ### Changelog
-
-            See https://github.com/blockman3063/ADB_X/releases
-          files: app/build/outputs/apk/release/app-release.apk
-          draft: false
-          prerelease: false
-
-      - name: Mirror full source to Xposed repo
-        env:
-          VC: ${{ steps.apk.outputs.versionCode }}
-          VN: ${{ steps.apk.outputs.versionName }}
-        run: |
-          git clone --branch main \
-            https://x-access-token:${{ secrets.XPOSED_TOKEN }}@github.com/Xposed-Modules-Repo/top.cbug.adbx.git \
-            xposed_mirror
-          cd xposed_mirror
-          # Drop everything except .git so rsync below is a clean mirror.
-          # -not -path './.git' excludes the .git directory itself;
-          # -not -path './.git/*' excludes its contents. Without both,
-          # `find -delete` errors with "cannot delete '.git': Directory
-          # not empty" under `set -e`.
-          find . -mindepth 1 \
-            -not -path './.git' -not -path './.git/*' -delete
-          cd ..
-          rsync -a --exclude='.git' --exclude='app/build' --exclude='.gradle' \
-            --exclude='.xposed_repo' --exclude='adb_x.jks' --exclude='adb_x.b64.txt' \
-            --exclude='keystore.properties' --exclude='local.properties' \
-            --exclude='*.db' --exclude='*.bak' --exclude='build_log.txt' \
-            --exclude='*.jar' ./ ./xposed_mirror/
-          cd xposed_mirror
-          cat > module.prop << PROPEOF
-          #
-          # ADB_X - Xposed module for wireless ADB enhancement
-          # https://github.com/blockman3063/ADB_X
-          #
-          name=ADB_X
-          package=top.cbug.adbx
-          author=blockman3063
-          description=ADB_X - 无线ADB调试增强 Xposed 模块。固定端口、配对码捕获、信任WiFi自动开启无线ADB。
-          version=$VN
-          versionCode=$VC
-          minSdk=30
-          maxSdk=36
-          PROPEOF
-          echo "- Release v$VN" >> changelog.txt
-
-      - name: Push mirror to Xposed repo
-        run: |
-          cd xposed_mirror
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit --allow-empty -m "Sync v${{ steps.apk.outputs.versionName }} from blockman3063/ADB_X"
-          git push origin main
-
-      - name: Build changelog since last release
-        id: changelog
-        env:
-          CURRENT_TAG: ${{ github.ref_name }}
-        run: |
-          # Find the previous v* tag (the most recent one before the one that
-          # just triggered this workflow). List commits between it and HEAD,
-          # formatted as a markdown bullet list for the release notes body.
-          PREV_TAG=$(git tag --sort=-creatordate \
-            | grep -E '^v[0-9]' \
-            | grep -v "^${CURRENT_TAG}$" \
-            | head -1 || true)
-          if [ -z "$PREV_TAG" ]; then
-            # First release — list the last 20 commits on main instead.
-            NOTES=$(git log --oneline -20 | sed 's/^/- /')
-            echo "First release — showing last 20 commits" >> "$GITHUB_STEP_SUMMARY"
+          # 优先使用 github.event.before，新建分支/force push 时回退到上一个 r* tag
+          before="${BEFORE_SHA:-}"
+          if [[ -n "$before" && "$before" != 0000000000000000000000000000000000000000 ]] \
+             && git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            range="${before}..${head_sha}"
           else
-            NOTES=$(git log "${PREV_TAG}..HEAD" --oneline | sed 's/^/- /')
-            echo "Commits since ${PREV_TAG}:" >> "$GITHUB_STEP_SUMMARY"
-            git log "${PREV_TAG}..HEAD" --oneline >> "$GITHUB_STEP_SUMMARY"
+            prev=""
+            if git rev-parse -q --verify "${head_sha}^" >/dev/null 2>&1; then
+              prev="$(git describe --tags --abbrev=0 --match 'r[0-9]*' "${head_sha}^" 2>/dev/null || true)"
+            fi
+            if [[ -n "$prev" ]]; then
+              range="${prev}..${head_sha}"
+            else
+              root="$(git rev-list --max-parents=0 "$head_sha" | tail -n 1)"
+              range="${root}..${head_sha}"
+            fi
           fi
-          # Persist NOTES to a file. Step outputs/env can't carry multi-line
-          # values in classic Actions, so we write to disk and the next step
-          # reads it back via a relative path.
-          printf '%s' "$NOTES" > changelog.txt
-          echo "wrote $(wc -l < changelog.txt) lines to changelog.txt" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create GitHub Release on Xposed repo
-        env:
-          GH_TOKEN: ${{ secrets.XPOSED_TOKEN }}
-          VC: ${{ steps.apk.outputs.versionCode }}
-          VN: ${{ steps.apk.outputs.versionName }}
+          notes="release-notes.md"
+          commits="$(git rev-list --no-merges --count "$range" 2>/dev/null || echo 0)"
+          merge_count="$(git rev-list --merges --count "$range" 2>/dev/null || echo 0)"
+          limit=200
+          compare_url="https://github.com/${GITHUB_REPOSITORY}/compare/${range/../...}"
+
+          {
+            echo "## 本次变更"
+            echo
+            if [[ "$commits" == "0" && "$merge_count" == "0" ]]; then
+              echo "- 无新提交（对同一提交重复发布）"
+            else
+              if [[ "$commits" -gt "$limit" ]]; then
+                echo "> 本次 push 共 ${commits} 个提交，正文仅列出最近 ${limit} 条，完整差异见 [提交对比](${compare_url})。"
+                echo
+                git log --no-merges --date=format:'%Y-%m-%d' --max-count="$limit" \
+                  --pretty='- **%s**（`%h`，%ad）' "$range"
+              elif [[ "$commits" != "0" ]]; then
+                git log --no-merges --date=format:'%Y-%m-%d' \
+                  --pretty='- **%s**（`%h`，%ad）' "$range"
+              fi
+              if [[ "$merge_count" != "0" ]]; then
+                echo
+                echo "<details><summary>合并提交 ${merge_count} 个</summary>"
+                echo
+                git log --merges --date=format:'%Y-%m-%d' \
+                  --pretty='- %s（`%h`，%ad）' "$range"
+                echo
+                echo "</details>"
+              fi
+            fi
+            echo
+            echo "---"
+            echo
+            echo "v${version} (build ${code}) · 新增 ${commits} 个提交（含 ${merge_count} 个合并） · [完整对比](${compare_url})"
+          } > "$notes"
+          test -s "$notes"
+          cat "$notes"
+
+          {
+            echo "VERSION=$version"
+            echo "VERSION_CODE_VALUE=$code"
+            echo "TAG=$tag"
+            echo "RELEASE_NOTES=$notes"
+            echo "RELEASE_COMMIT=$head_sha"
+            echo "RELEASE_TITLE=ADB Tool v${version} (${tag})"
+          } >> "$GITHUB_ENV"
+
+      - name: 运行单元测试并构建 Release APK
+        shell: bash
         run: |
-          # Tag must match LSPosed repo indexer regex /^\d+-.+$/ — leading
-          # digits, then a dash, then anything. versionCode is a pure int;
-          # versionName may contain dots. This avoids the immutable-release
-          # tag-reuse block and keeps modules.lsposed.org indexing the build.
-          TAG_NAME="$VC-$VN"
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace "-Dorg.gradle.jvmargs=${CI_GRADLE_JVMARGS}" \
+            testDebugUnitTest assembleRelease
 
-          # Build the release notes body, then POST as JSON via a python
-          # heredoc so we don't fight with bash/awk string escaping for
-          # embedded newlines, quotes, or backslashes in commit messages.
-          PAYLOAD=$(python3 <<PYEOF
-          import json
-          with open('changelog.txt') as f:
-              notes = f.read()
-          body = "ADB_X v$VN - wireless ADB enhancement Xposed module.\n\n## Changes since previous release\n\n" + notes + "\n\nSource: https://github.com/blockman3063/ADB_X"
-          payload = {
-              "tag_name":   "$TAG_NAME",
-              "name":       "ADB_X v$VN",
-              "body":       body,
-              "draft":      True,
-              "prerelease": False,
-          }
-          import sys
-          sys.stdout.write(json.dumps(payload))
-          PYEOF)
+      - name: 签名 APK、校验并生成 SHA256
+        shell: bash
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
 
-          # Create as DRAFT first so we can upload asset before lock
-          DRAFT_RESPONSE=$(curl -s -X POST \
-            -H "Authorization: token $GH_TOKEN" \
-            -H "Accept: application/vnd.github.v3+json" \
-            "https://api.github.com/repos/Xposed-Modules-Repo/top.cbug.adbx/releases" \
-            -d "$PAYLOAD")
-          RELEASE_ID=$(echo "$DRAFT_RESPONSE" | grep -m1 '"id":' | head -1 | sed 's/[^0-9]//g')
+          src="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$src" ]]; then
+            src="app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          test -f "$src"
 
-          if [ -z "$RELEASE_ID" ]; then
-            echo "ERROR: failed to create draft release"
-            echo "$DRAFT_RESPONSE"
-            exit 1
+          aligned="$RUNNER_TEMP/aligned.apk"
+          apk="release/ADB_Tool_v${VERSION}_${TAG}.apk"
+          sums="release/ADB_Tool_v${VERSION}_${TAG}_SHA256SUMS.txt"
+
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          zipalign="$(find "$ANDROID_HOME/build-tools" -type f -name zipalign | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          test -x "$zipalign"
+
+          "$zipalign" -f -p 4 "$src" "$aligned"
+
+          # 优先使用仓库 Secrets 中的正式签名密钥库（保证可覆盖升级）；
+          # 未配置 Secrets 时回退至临时 debug 密钥签名，确保产出的 APK 可直接安装测试。
+          if [[ -n "${SIGNING_KEYSTORE_BASE64:-}" ]]; then
+            test -n "${SIGNING_STORE_PASSWORD:-}"
+            test -n "${SIGNING_KEY_ALIAS:-}"
+            test -n "${SIGNING_KEY_PASSWORD:-}"
+            keystore="$RUNNER_TEMP/release.jks"
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$keystore"
+            "$apksigner" sign \
+              --ks "$keystore" \
+              --ks-pass "pass:${SIGNING_STORE_PASSWORD}" \
+              --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+              --key-pass "pass:${SIGNING_KEY_PASSWORD}" \
+              --out "$apk" \
+              "$aligned"
+            echo "已使用正式签名 Secrets 签名 APK"
+          else
+            echo "::warning::未配置 SIGNING_KEYSTORE_BASE64 等正式签名 Secrets，当前回退至临时 Debug 密钥签名（跨版本覆盖升级前请配置正式密钥）。"
+            keystore="$RUNNER_TEMP/debug.keystore"
+            keytool -genkeypair -v -keystore "$keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=ADB Tool CI,O=ADB Tool,C=CN"
+            "$apksigner" sign \
+              --ks "$keystore" \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out "$apk" \
+              "$aligned"
           fi
 
-          echo "Draft release $TAG_NAME created with id $RELEASE_ID"
+          "$apksigner" verify --verbose --print-certs "$apk"
 
-          # Upload asset (draft releases are not immutable).
-          # The release APK was built earlier in app/build/outputs/apk/release/
-          # by the 'Build release APK' step. We upload it with a flat name
-          # so the URL is stable across builds with the same versionName.
-          cp "app/build/outputs/apk/release/app-release.apk" "./adb_x_v$VN.apk"
-          UPLOAD_RESULT=$(curl -s -X POST \
-            -H "Authorization: token $GH_TOKEN" \
-            -H "Content-Type: application/vnd.android.package-archive" \
-            "https://uploads.github.com/repos/Xposed-Modules-Repo/top.cbug.adbx/releases/$RELEASE_ID/assets?name=adb_x_v$VN.apk" \
-            --data-binary @./adb_x_v$VN.apk)
-          echo "Upload: $UPLOAD_RESULT"
+          (
+            cd release
+            sha256sum "$(basename "$apk")" > "$(basename "$sums")"
+          )
+          test -s "$sums"
+          ls -lh release
 
-          # Now publish the draft
-          curl -s -X PATCH \
-            -H "Authorization: token $GH_TOKEN" \
-            -H "Accept: application/vnd.github.v3+json" \
-            "https://api.github.com/repos/Xposed-Modules-Repo/top.cbug.adbx/releases/$RELEASE_ID" \
-            -d '{"draft":false}'
+      - name: 上传构建附件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ADB-Tool-${{ env.TAG }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
 
-          echo "✅ Published release $TAG_NAME with APK adb_x_v$VN.apk"
+      - name: 创建或更新 GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(release/*)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" \
+              --target "$RELEASE_COMMIT" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$RELEASE_NOTES" \
+              --latest
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --target "$RELEASE_COMMIT" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$RELEASE_NOTES" \
+              --latest
+          fi
 
+      - name: 清理临时签名文件
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/debug.keystore" "$RUNNER_TEMP/aligned.apk"

@@ -18,9 +18,9 @@
 
     <!-- 仅同签名 ADB Tool 自身可发送内部配置/清日志/控制广播，防止第三方应用篡改模块配置 -->
     <permission
-        android:name="top.cbug.adbx.permission.INTERNAL_CMD"
+        android:name="com.adbtool.permission.INTERNAL_CMD"
         android:protectionLevel="signature" />
-    <uses-permission android:name="top.cbug.adbx.permission.INTERNAL_CMD" />
+    <uses-permission android:name="com.adbtool.permission.INTERNAL_CMD" />
 
     <application
         android:name=".AdbxApplication"
@@ -34,7 +34,7 @@
 
         <!-- 编译期系统 Hook 指纹：供 LSPosed API 102 onHotReloading() 判断是否需要热重载 -->
         <meta-data
-            android:name="top.cbug.adbx.hook_fingerprint"
+            android:name="com.adbtool.hook_fingerprint"
             android:value="${hookFingerprint}" />
 
         <activity
@@ -48,7 +48,7 @@
         </activity>
 
         <!--
-            固定 TCP 端口专用广播接收器（需显式发给包名 `top.cbug.adbx`）。
+            固定 TCP 端口专用广播接收器（需显式发给包名 `com.adbtool`）。
             原因：Android 15 SELinux `plat_sepolicy.cil` 对 `system_server` 写入
             `service.adb.tcp.port` (adbd_config_prop) 设有 neverallow，因此固定 TCP 端口切换
             由本 Receiver 在后台协程按需通过 Root 执行；
@@ -58,8 +58,8 @@
             android:name=".automation.AdbControlReceiver"
             android:exported="true">
             <intent-filter>
-                <action android:name="top.cbug.adbx.action.ENABLE_FIXED_TCP" />
-                <action android:name="top.cbug.adbx.action.DISABLE_FIXED_TCP" />
+                <action android:name="com.adbtool.action.ENABLE_FIXED_TCP" />
+                <action android:name="com.adbtool.action.DISABLE_FIXED_TCP" />
             </intent-filter>
         </receiver>
 

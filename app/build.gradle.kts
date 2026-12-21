@@ -1,4 +1,4 @@
-﻿import java.security.MessageDigest
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -18,8 +18,8 @@ fun computeSystemHookFingerprint(moduleDir: File, appId: String): String {
     val digest = MessageDigest.getInstance("SHA-256")
     digest.update("appId=$appId\n".toByteArray(Charsets.UTF_8))
     val roots = listOf(
-        File(moduleDir, "src/main/kotlin/top/cbug/adbx/xposed"),
-        File(moduleDir, "src/main/kotlin/top/cbug/adbx/core"),
+        File(moduleDir, "src/main/kotlin/com/adbtool/xposed"),
+        File(moduleDir, "src/main/kotlin/com/adbtool/core"),
         File(moduleDir, "src/main/resources/META-INF/xposed"),
     )
     val files = mutableListOf<File>()
@@ -40,11 +40,11 @@ fun computeSystemHookFingerprint(moduleDir: File, appId: String): String {
 }
 
 android {
-    namespace = "top.cbug.adbx"
+    namespace = "com.adbtool"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "top.cbug.adbx"
+        applicationId = "com.adbtool"
         minSdk = 30
         targetSdk = 36
         versionCode = 201
