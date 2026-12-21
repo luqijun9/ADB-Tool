@@ -36,6 +36,7 @@ import io.github.suqi8.coui.kmp.preference.SwitchPreference
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import top.cbug.adbx.automation.BroadcastCommandBuilder
 import top.cbug.adbx.core.AdbxConfig
 import top.cbug.adbx.core.AdbxContract
 import top.cbug.adbx.data.LiveAdbState
@@ -44,6 +45,7 @@ private data class BroadcastActionDoc(
     val title: String,
     val action: String,
     val extrasHint: String,
+    val shellCommand: String,
     val buildTestIntent: (AdbxConfig) -> Intent,
 )
 
@@ -61,13 +63,17 @@ fun AutomationTab(
     val scope = rememberCoroutineScope()
     var showTokenDialog by remember { mutableStateOf(false) }
 
-    val docs = remember(config.fixedTcpPort) {
+    val docs = remember(config.fixedTcpPort, config.broadcastToken) {
         val tlsTargetPkg = AdbxContract.SYSTEM_PACKAGE
         listOf(
             BroadcastActionDoc(
                 title = "开启无线调试",
                 action = AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
-                extrasHint = "发给包名：android（零后台直达 system_server）｜可选 extra：delay_minutes(Int), token",
+                extrasHint = "零后台直达 system_server｜可选 extra：delay_minutes(Int), token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_ENABLE_WIRELESS_ADB).apply {
                         setPackage(tlsTargetPkg)
@@ -78,7 +84,11 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "关闭无线调试",
                 action = AdbxContract.ACTION_DISABLE_WIRELESS_ADB,
-                extrasHint = "发给包名：android（始终放行，不受锁屏防关闭拦截）｜可选 extra：token",
+                extrasHint = "始终放行，不受锁屏防关闭拦截｜可选 extra：token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_DISABLE_WIRELESS_ADB,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_DISABLE_WIRELESS_ADB).apply {
                         setPackage(tlsTargetPkg)
@@ -89,7 +99,11 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "切换无线调试开关",
                 action = AdbxContract.ACTION_TOGGLE_WIRELESS_ADB,
-                extrasHint = "发给包名：android（零后台直达）｜当前开则关，当前关则开；可选 token",
+                extrasHint = "当前开则关，当前关则开｜可选 extra：token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_TOGGLE_WIRELESS_ADB,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_TOGGLE_WIRELESS_ADB).apply {
                         setPackage(tlsTargetPkg)
@@ -100,7 +114,11 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "统一设置开关（参数化）",
                 action = AdbxContract.ACTION_SET_WIRELESS_ADB,
-                extrasHint = "发给包名：android｜必填 extra：enabled=true/false（兼容 1/0）；可选 delay_minutes, token",
+                extrasHint = "必填 extra：enabled=true/false（兼容 1/0）｜可选 delay_minutes, token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_SET_WIRELESS_ADB,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_SET_WIRELESS_ADB).apply {
                         setPackage(tlsTargetPkg)
@@ -112,7 +130,11 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "动态调整锁屏延迟策略",
                 action = AdbxContract.ACTION_SET_KEEP_ALIVE,
-                extrasHint = "发给包名：android｜extra：enabled(Boolean), delay_minutes(Int, <=0 表示永不自动关闭)",
+                extrasHint = "extra：enabled(Boolean), delay_minutes(Int, <=0 表示永不自动关闭), token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_SET_KEEP_ALIVE,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_SET_KEEP_ALIVE).apply {
                         setPackage(tlsTargetPkg)
@@ -125,7 +147,11 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "开启固定 TCP 端口",
                 action = AdbxContract.ACTION_ENABLE_FIXED_TCP,
-                extrasHint = "发给包名：${AdbxContract.PACKAGE_NAME}（显式拉起走 Root 重启 adbd）｜可选 port(Int, 默认 ${config.fixedTcpPort})",
+                extrasHint = "包名需填 ${AdbxContract.PACKAGE_NAME}（走 Root 重启 adbd）｜可选 port(Int, 默认 ${config.fixedTcpPort}), token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_ENABLE_FIXED_TCP,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_ENABLE_FIXED_TCP).apply {
                         setPackage(AdbxContract.PACKAGE_NAME)
@@ -137,7 +163,11 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "关闭固定 TCP 端口",
                 action = AdbxContract.ACTION_DISABLE_FIXED_TCP,
-                extrasHint = "发给包名：${AdbxContract.PACKAGE_NAME}（显式拉起走 Root 切回 TLS 模式）｜可选 token",
+                extrasHint = "包名需填 ${AdbxContract.PACKAGE_NAME}（走 Root 切回 TLS 模式）｜可选 token",
+                shellCommand = BroadcastCommandBuilder.buildShellCommand(
+                    AdbxContract.ACTION_DISABLE_FIXED_TCP,
+                    config,
+                ),
                 buildTestIntent = { cfg ->
                     Intent(AdbxContract.ACTION_DISABLE_FIXED_TCP).apply {
                         setPackage(AdbxContract.PACKAGE_NAME)
@@ -165,7 +195,7 @@ fun AutomationTab(
             ) {
                 SwitchPreference(
                     title = "允许外部广播控制",
-                    summary = "直连 system_server（发给包名 android）：零 Root、即使 ADB Tool 彻底关闭或被冻结也能即时响应",
+                    summary = "直连 system_server：零 Root、即使 ADB Tool 被强行停止或冻结也能即时响应",
                     checked = liveState.hookAlive && config.broadcastControlEnabled,
                     enabled = liveState.hookAlive,
                     onCheckedChange = { checked ->
@@ -198,7 +228,7 @@ fun AutomationTab(
         }
 
         item(key = "macrodroid_guide") {
-            SmallTitle(text = "MacroDroid 配置指南")
+            SmallTitle(text = "自动化配置指南")
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -207,19 +237,30 @@ fun AutomationTab(
                 insideMargin = PaddingValues(16.dp),
             ) {
                 Text(
-                    text = "在 MacroDroid 中新建动作：",
+                    text = "方式一：发送 Intent（推荐，免 Root）",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = COUITheme.colorScheme.labelPrimary,
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "1. 选择「连接性 / 设备动作 → 发送 Intent」\n" +
+                    text = "1. 在 MacroDroid / Tasker 选择「发送 Intent」\n" +
                         "2. 目标（Target）选择「广播（Broadcast）」\n" +
-                        "3. 动作（Action）粘贴下方任意接口名\n" +
-                        "4. 包名（Package）：\n" +
-                        "   • 开关无线调试 / 调整延迟策略 → 填 android（或留空），直达 system_server，ADB Tool 彻底关闭/被冻结也能秒生效\n" +
-                        "   • 切换固定 TCP 端口（需 Root 重启 adbd）→ 填 ${AdbxContract.PACKAGE_NAME}，系统会按需显式拉起执行",
+                        "3. 动作（Action）粘贴下方接口名，包名默认留空即可\n" +
+                        "4. 仅固定 TCP 端口需填包名 ${AdbxContract.PACKAGE_NAME}（需 Root 重启 adbd）",
+                    fontSize = 13.sp,
+                    color = COUITheme.colorScheme.labelSecondary,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "方式二：Shell 命令（Root / Shizuku / Termux）",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = COUITheme.colorScheme.labelPrimary,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "点击下方「复制命令」可直接粘贴执行（不含 adb shell 前缀，已自动带入当前密钥与固定端口号）。",
                     fontSize = 13.sp,
                     color = COUITheme.colorScheme.labelSecondary,
                 )
@@ -261,18 +302,25 @@ fun AutomationTab(
                     Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         TextButton(
                             text = "复制 Action",
                             onClick = { onCopy("Broadcast Action", doc.action, "已复制：${doc.action}") },
+                            modifier = Modifier.weight(1.15f),
+                        )
+                        TextButton(
+                            text = "复制命令",
+                            onClick = {
+                                onCopy("Shell Command", doc.shellCommand, "已复制命令：${doc.shellCommand}")
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         val isFixedTcpAction = doc.action == AdbxContract.ACTION_ENABLE_FIXED_TCP ||
                             doc.action == AdbxContract.ACTION_DISABLE_FIXED_TCP
                         val canTest = if (isFixedTcpAction) liveState.hasRoot else liveState.hookAlive
                         TextButton(
-                            text = "本机测试",
+                            text = "测试",
                             enabled = canTest,
                             onClick = {
                                 if (!config.broadcastControlEnabled) {
@@ -286,7 +334,7 @@ fun AutomationTab(
                                     onAfterTestBroadcast()
                                 }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(0.75f),
                             colors = ButtonDefaults.textButtonColorsPrimary(),
                         )
                     }
@@ -317,7 +365,7 @@ private fun TokenDialog(
     OverlayDialog(
         show = show,
         title = "广播校验密钥（token）",
-        summary = "留空则免校验；设置后，MacroDroid 发送 Intent 需附带 String extra：token = 密钥",
+        summary = "留空则免校验；设置后，发送 Intent 或 Shell 命令需附带 String extra：token = 密钥",
         onDismissRequest = onDismiss,
         content = {
             TextField(

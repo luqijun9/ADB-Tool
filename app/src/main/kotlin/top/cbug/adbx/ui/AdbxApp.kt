@@ -215,7 +215,7 @@ fun AdbxApp() {
                     selectedTab == 0 && liveState.primaryAddress.isNotBlank() -> liveState.primaryAddress
                     selectedTab == 0 && liveState.wirelessTlsEnabled -> "无线调试已开启"
                     selectedTab == 0 -> "无线调试已关闭"
-                    selectedTab == 1 -> "MacroDroid / Tasker 广播与快捷磁贴"
+                    selectedTab == 1 -> "广播、Shell 命令与快捷磁贴"
                     selectedTab == 2 -> "共 ${liveState.recentEvents.size} 条系统审计记录"
                     else -> "ADB Tool"
                 },
