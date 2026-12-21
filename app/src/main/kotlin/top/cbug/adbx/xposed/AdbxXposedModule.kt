@@ -127,12 +127,16 @@ class AdbxXposedModule : XposedModule() {
             stopActiveResourcesForHotReload()
 
             val state = HashMap<String, Any?>()
+            val wirelessOnNow = sSystemContext?.let { isWirelessAdbEnabled(it) } ?: false
             state[STATE_CONTEXT] = sSystemContext
             state[STATE_SYSTEM_CL] = sSystemClassLoader
             state[STATE_SETTINGS_CL] = sSettingsClassLoader
             state[STATE_ADB_SERVICE] = sAdbServiceInstance
             state[STATE_HOT_RELOAD_COUNT] = sHotReloadCount
-            state[STATE_LIVE_TLS_PORT] = sStateSnapshot.liveTlsPort
+            state[STATE_LIVE_TLS_PORT] = KeepAlivePolicy.normalizeTlsPort(
+                port = sStateSnapshot.liveTlsPort,
+                wirelessEnabled = wirelessOnNow,
+            )
             state[STATE_DEADLINE_ELAPSED] = sScreenOffDeadlineElapsedMs ?: 0L
             state[STATE_DEADLINE_EPOCH] = sStateSnapshot.screenOffDeadlineEpochMs
             state[STATE_CONFIG_B64] = sCurrentConfig.encode()
@@ -156,6 +160,8 @@ class AdbxXposedModule : XposedModule() {
 
             restoreStateFromHotReload(param.savedInstanceState)
             sHotReloadCount += 1
+            // 热重载发生时 system_server 早已完成启动，系统 Provider 与 Binder 服务均可安全访问
+            sSystemProvidersReady = true
 
             val resolvedSystemCl = resolveClassLoader(
                 oldHandles = param.oldHookHandles,
@@ -228,7 +234,7 @@ class AdbxXposedModule : XposedModule() {
     }
 
     private fun installAndroidHooks(cl: ClassLoader) {
-        // 1. AdbService.systemReady() & broadcastPortInfo(int)
+        // 1. AdbService.systemReady() / broadcastPortInfo(int) / setAdbEnabled(boolean, byte)
         val adbServiceClass = findClassOrNull("com.android.server.adb.AdbService", cl)
         if (adbServiceClass != null) {
             findDeclaredMethod(adbServiceClass, "systemReady")?.let { method ->
@@ -240,6 +246,7 @@ class AdbxXposedModule : XposedModule() {
                             val ret = chain.proceed()
                             val svc = chain.thisObject
                             sAdbServiceInstance = svc
+                            sSystemProvidersReady = true
                             val ctx = runCatching { getFieldValue(svc, "mContext") as? Context }.getOrNull()
                             if (ctx != null) {
                                 sHandler?.post { bindSystemContext(ctx) }
@@ -264,13 +271,64 @@ class AdbxXposedModule : XposedModule() {
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept { chain ->
                             val ret = chain.proceed()
+                            chain.thisObject?.let { sAdbServiceInstance = it }
                             val port = (chain.args.getOrNull(0) as? Int) ?: 0
-                            val normalized = if (port in 1024..65535) port else 0
-                            updateState { it.copy(liveTlsPort = normalized) }
+                            val normalized = KeepAlivePolicy.normalizeTlsPort(
+                                port = port,
+                                wirelessEnabled = port in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT,
+                            )
+                            if (normalized > 0) {
+                                cancelTlsPortFollowUp()
+                            }
+                            if (sStateSnapshot.liveTlsPort != normalized) {
+                                updateState { it.copy(liveTlsPort = normalized) }
+                            }
                             ret
                         }
                     sMountedHookIds.add(HOOK_ID_ADB_PORT_INFO)
                 }.onFailure { logErr("Hook AdbService.broadcastPortInfo failed", it) }
+            }
+
+            // ① 解决场景：AOSP AdbService.setAdbEnabled(false, ADB_TRANSPORT_WIFI) 仅重置内部
+            //    mConnectionPort=-1 并取消 AdbConnectionPortPoller，不会回调 broadcastPortInfo(-1)，
+            //    导致关闭无线调试后快照中残留上次旧端口，用户短时间内重开时 UI 立刻闪现旧端口。
+            // ② 保护边界：仅处理 transportType == ADB_TRANSPORT_WIFI(1)，绝不干扰 USB ADB(0)。
+            // ③ 兜底补偿：关闭时强制把 liveTlsPort 清零；开启时先清零再启动有限次轻量异步跟进探测，
+            //    若 broadcastPortInfo 未触发或延迟到达也能尽快同步新端口，拿到后即停。
+            findDeclaredMethod(
+                adbServiceClass,
+                "setAdbEnabled",
+                Boolean::class.javaPrimitiveType!!,
+                Byte::class.javaPrimitiveType!!,
+            )?.let { method ->
+                runCatching {
+                    hook(method)
+                        .setId(HOOK_ID_ADB_SET_ENABLED)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val svc = chain.thisObject
+                            svc?.let { sAdbServiceInstance = it }
+                            val enable = (chain.args.getOrNull(0) as? Boolean) ?: false
+                            val transport = (chain.args.getOrNull(1) as? Byte) ?: -1
+                            val prevWifiEnabled = if (transport == ADB_TRANSPORT_WIFI && svc != null) {
+                                runCatching { getFieldValue(svc, "mIsAdbWifiEnabled") as? Boolean }.getOrNull()
+                            } else {
+                                null
+                            }
+                            val ret = chain.proceed()
+                            if (transport == ADB_TRANSPORT_WIFI) {
+                                if (!enable) {
+                                    cancelTlsPortFollowUp()
+                                    clearLiveTlsPortIfNeeded()
+                                } else if (prevWifiEnabled != true) {
+                                    clearLiveTlsPortIfNeeded()
+                                    scheduleTlsPortFollowUp(attempt = 0)
+                                }
+                            }
+                            ret
+                        }
+                    sMountedHookIds.add(HOOK_ID_ADB_SET_ENABLED)
+                }.onFailure { logErr("Hook AdbService.setAdbEnabled failed", it) }
             }
         }
 
@@ -413,21 +471,43 @@ class AdbxXposedModule : XposedModule() {
                 return true
             }
 
-            if (cfg.allowBssidRoam && receiverObj != null && tryUpdateAdbConnectionBssid(receiverObj, newBssid)) {
-                recordEvent(
-                    action = GuardEvent.ACTION_ROAM_KEPT,
-                    caller = "AdbDebuggingManager",
-                    detail = "Wi-Fi BSSID 漫游至 $newBssid，已同步保持不断连",
-                )
-                return false
+            // ① 解决场景：刚开启无线调试时 AdbDebuggingManager 注册监听会立刻收到粘性 Wi-Fi 广播，
+            //    或日常网络状态广播中 BSSID 根本未发生变化；旧逻辑在 oldBssid == newBssid 时返回 false，
+            //    导致误报“拦截 Wi-Fi BSSID 变化”并吞掉系统正常广播、同时反复触发 Settings.Global 写入。
+            // ② 判断边界：先读取 mAdbConnectionInfo.mBssid 并交由 KeepAlivePolicy.evaluateBssidTransition
+            //    判定；仅当 oldBssid 非空且确实不等于 newBssid 时才走漫游同步或拦截。
+            // ③ 兜底补偿：若反射读取 connInfo 失败无法判断旧 BSSID，放行原广播以免误杀正常连接；
+            //    若确认漫游但写回 mBssid 失败，则回退为拦截以保护无线调试不掉线。
+            if (receiverObj == null) return false
+            val oldBssid = readAdbConnectionBssid(receiverObj)
+            return when (KeepAlivePolicy.evaluateBssidTransition(oldBssid, newBssid, cfg.allowBssidRoam)) {
+                KeepAlivePolicy.BssidTransitionAction.PASS_THROUGH -> false
+                KeepAlivePolicy.BssidTransitionAction.UPDATE_AND_ALLOW -> {
+                    if (tryUpdateAdbConnectionBssid(receiverObj, newBssid)) {
+                        recordEvent(
+                            action = GuardEvent.ACTION_ROAM_KEPT,
+                            caller = "AdbDebuggingManager",
+                            detail = "Wi-Fi BSSID 漫游至 $newBssid，已同步保持不断连",
+                        )
+                        false
+                    } else {
+                        recordEvent(
+                            action = GuardEvent.ACTION_BLOCKED,
+                            caller = "AdbDebuggingManager",
+                            detail = "拦截 Wi-Fi BSSID 变化触发的无线调试关闭",
+                        )
+                        true
+                    }
+                }
+                KeepAlivePolicy.BssidTransitionAction.BLOCK_CHANGE -> {
+                    recordEvent(
+                        action = GuardEvent.ACTION_BLOCKED,
+                        caller = "AdbDebuggingManager",
+                        detail = "拦截 Wi-Fi BSSID 变化触发的无线调试关闭",
+                    )
+                    true
+                }
             }
-
-            recordEvent(
-                action = GuardEvent.ACTION_BLOCKED,
-                caller = "AdbDebuggingManager",
-                detail = "拦截 Wi-Fi BSSID 变化触发的无线调试关闭",
-            )
-            return true
         }
         return false
     }
@@ -455,8 +535,16 @@ class AdbxXposedModule : XposedModule() {
         val screenOn = ctx?.let { isScreenInteractive(it) } ?: true
 
         if (!isDisabling) {
-            if (value == "1" && ctx != null && !screenOn) {
-                sHandler?.post { armScreenOffTimerIfNeeded(ctx, reason = "锁屏下开启无线调试") }
+            if (value == "1" && ctx != null) {
+                sHandler?.post {
+                    if (!screenOn) {
+                        armScreenOffTimerIfNeeded(ctx, reason = "锁屏下开启无线调试")
+                    }
+                    // 若开启瞬间快照里还是 0 或来自外部设置页开启，安排轻量端口跟进（不阻塞 mutateGlobalSetting）
+                    if (sStateSnapshot.liveTlsPort == 0) {
+                        scheduleTlsPortFollowUp(attempt = 0)
+                    }
+                }
             }
             return false
         }
@@ -485,7 +573,11 @@ class AdbxXposedModule : XposedModule() {
         }
 
         if (ctx != null) {
-            sHandler?.post { cancelScreenOffTimer(ctx, logIfCanceled = false) }
+            sHandler?.post {
+                cancelScreenOffTimer(ctx, logIfCanceled = false)
+                cancelTlsPortFollowUp()
+                clearLiveTlsPortIfNeeded()
+            }
         }
         if (!bypass) {
             recordEvent(
@@ -497,14 +589,26 @@ class AdbxXposedModule : XposedModule() {
         return false
     }
 
+    /**
+     * 延迟重试绑定系统上下文，规避开机早期 system_server 尚未完成核心服务注册时的抢跑 NPE。
+     *
+     * ① 解决场景：模块在 onSystemServerStarting 阶段启动后台线程，6 秒后 ActivityManager /
+     *    ContentService / SettingsProvider 在部分设备（如 RMX3800 热重启）上仍未安装完毕，
+     *    旧实现直接调用 registerReceiver / Settings.Global 会连续抛 5 次 NPE + 1 次 IllegalStateException。
+     * ② 保护边界：先无副作用探测 ServiceManager("activity")、"content" 与 Settings.Global 可读性，
+     *    未就绪则静默延后重试，最多重试 MAX_INIT_RETRY 次（约 45 秒）。
+     * ③ 兜底补偿：即便重试耗尽，AdbService.systemReady() 回调到达时也会直接触发 bindSystemContext()。
+     */
     private fun bindSystemContextWithRetry(attempt: Int) {
+        if (sReceiversRegistered) return
         val ctx = sSystemContext ?: acquireSystemContext()
-        if (ctx == null) {
+        if (ctx == null || !isSystemServicesReady(ctx)) {
             if (attempt < MAX_INIT_RETRY) {
                 sHandler?.postDelayed({ bindSystemContextWithRetry(attempt + 1) }, INIT_RETRY_DELAY_MS)
             }
             return
         }
+        sSystemProvidersReady = true
         bindSystemContext(ctx)
     }
 
@@ -513,87 +617,118 @@ class AdbxXposedModule : XposedModule() {
             val appCtx = ctx.applicationContext ?: ctx
             sSystemContext = appCtx
             if (sReceiversRegistered) return
+            if (!sSystemProvidersReady && !isSystemServicesReady(appCtx)) {
+                sHandler?.postDelayed({ bindSystemContextWithRetry(attempt = 0) }, INIT_RETRY_DELAY_MS)
+                return
+            }
+            sSystemProvidersReady = true
 
             reloadConfig(appCtx)
             loadExistingEvents(appCtx)
 
             // 1. 监听 Settings.Global.adbx_v2_config 变更
-            runCatching {
-                val obs = object : ContentObserver(sHandler) {
-                    override fun onChange(selfChange: Boolean) {
-                        reloadConfig(appCtx)
-                        reconcileTimerAfterConfigChange(appCtx)
+            if (sConfigObserver == null) {
+                runCatching {
+                    val obs = object : ContentObserver(sHandler) {
+                        override fun onChange(selfChange: Boolean) {
+                            reloadConfig(appCtx)
+                            reconcileTimerAfterConfigChange(appCtx)
+                        }
                     }
-                }
-                appCtx.contentResolver.registerContentObserver(
-                    Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_CONFIG),
-                    false,
-                    obs,
-                )
-                sConfigObserver = obs
-            }.onFailure { logErr("registerContentObserver failed", it) }
+                    appCtx.contentResolver.registerContentObserver(
+                        Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_CONFIG),
+                        false,
+                        obs,
+                    )
+                    sConfigObserver = obs
+                }.onFailure { logErr("registerContentObserver failed", it) }
+            }
 
             // 2. 内部签名权限广播接收器（仅同签名 ADB Tool 可发，免 Root 保存配置、心跳与清日志）
-            runCatching {
-                val internalFilter = IntentFilter().apply {
-                    addAction(AdbxContract.ACTION_INTERNAL_PING)
-                    addAction(AdbxContract.ACTION_INTERNAL_SAVE_CONFIG)
-                    addAction(AdbxContract.ACTION_INTERNAL_SET_WIRELESS)
-                    addAction(AdbxContract.ACTION_INTERNAL_CLEAR_LOGS)
-                    addAction(AdbxContract.ACTION_INTERNAL_RELOAD_CONFIG)
-                }
-                val rcv = createInternalReceiver()
-                registerReceiverCompat(
-                    ctx = appCtx,
-                    receiver = rcv,
-                    filter = internalFilter,
-                    permission = AdbxContract.PERMISSION_INTERNAL_CMD,
-                )
-                sInternalReceiver = rcv
-            }.onFailure { logErr("register internalReceiver failed", it) }
+            if (sInternalReceiver == null) {
+                runCatching {
+                    val internalFilter = IntentFilter().apply {
+                        addAction(AdbxContract.ACTION_INTERNAL_PING)
+                        addAction(AdbxContract.ACTION_INTERNAL_SAVE_CONFIG)
+                        addAction(AdbxContract.ACTION_INTERNAL_SET_WIRELESS)
+                        addAction(AdbxContract.ACTION_INTERNAL_CLEAR_LOGS)
+                        addAction(AdbxContract.ACTION_INTERNAL_RELOAD_CONFIG)
+                    }
+                    val rcv = createInternalReceiver()
+                    registerReceiverCompat(
+                        ctx = appCtx,
+                        receiver = rcv,
+                        filter = internalFilter,
+                        permission = AdbxContract.PERMISSION_INTERNAL_CMD,
+                    )
+                    sInternalReceiver = rcv
+                }.onFailure { logErr("register internalReceiver failed", it) }
+            }
 
             // 3. 系统生命周期广播（锁屏/亮屏 + 延迟关闭闹钟）
-            runCatching {
-                val lifecycleFilter = IntentFilter().apply {
-                    addAction(Intent.ACTION_SCREEN_OFF)
-                    addAction(Intent.ACTION_SCREEN_ON)
-                    addAction(AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM)
-                }
-                val rcv = createLifecycleReceiver()
-                registerReceiverCompat(
-                    ctx = appCtx,
-                    receiver = rcv,
-                    filter = lifecycleFilter,
-                    permission = null,
-                )
-                sLifecycleReceiver = rcv
-            }.onFailure { logErr("register lifecycleReceiver failed", it) }
+            if (sLifecycleReceiver == null) {
+                runCatching {
+                    val lifecycleFilter = IntentFilter().apply {
+                        addAction(Intent.ACTION_SCREEN_OFF)
+                        addAction(Intent.ACTION_SCREEN_ON)
+                        addAction(AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM)
+                    }
+                    val rcv = createLifecycleReceiver()
+                    registerReceiverCompat(
+                        ctx = appCtx,
+                        receiver = rcv,
+                        filter = lifecycleFilter,
+                        permission = null,
+                    )
+                    sLifecycleReceiver = rcv
+                }.onFailure { logErr("register lifecycleReceiver failed", it) }
+            }
 
             // 4. 对外自动化广播接收器（MacroDroid / Tasker 发给 `android` 或留空包名，零后台直达 system_server）
-            runCatching {
-                val extFilter = IntentFilter().apply {
-                    addAction(AdbxContract.ACTION_ENABLE_WIRELESS_ADB)
-                    addAction(AdbxContract.ACTION_DISABLE_WIRELESS_ADB)
-                    addAction(AdbxContract.ACTION_TOGGLE_WIRELESS_ADB)
-                    addAction(AdbxContract.ACTION_SET_WIRELESS_ADB)
-                    addAction(AdbxContract.ACTION_SET_KEEP_ALIVE)
-                }
-                val rcv = createExternalAutomationReceiver()
-                registerReceiverCompat(
-                    ctx = appCtx,
-                    receiver = rcv,
-                    filter = extFilter,
-                    permission = null,
-                )
-                sExternalReceiver = rcv
-                sReceiversRegistered = true
-                updateState { it.copy(broadcastReceiverRegistered = true) }
-            }.onFailure { logErr("register externalReceiver failed", it) }
-
-            queryLiveTlsPortFromAdbService()?.let { port ->
-                if (port in 1024..65535) updateState { it.copy(liveTlsPort = port) }
+            if (sExternalReceiver == null) {
+                runCatching {
+                    val extFilter = IntentFilter().apply {
+                        addAction(AdbxContract.ACTION_ENABLE_WIRELESS_ADB)
+                        addAction(AdbxContract.ACTION_DISABLE_WIRELESS_ADB)
+                        addAction(AdbxContract.ACTION_TOGGLE_WIRELESS_ADB)
+                        addAction(AdbxContract.ACTION_SET_WIRELESS_ADB)
+                        addAction(AdbxContract.ACTION_SET_KEEP_ALIVE)
+                    }
+                    val rcv = createExternalAutomationReceiver()
+                    registerReceiverCompat(
+                        ctx = appCtx,
+                        receiver = rcv,
+                        filter = extFilter,
+                        permission = null,
+                    )
+                    sExternalReceiver = rcv
+                }.onFailure { logErr("register externalReceiver failed", it) }
             }
-            publishState(appCtx)
+
+            val allRegistered = sInternalReceiver != null &&
+                sLifecycleReceiver != null &&
+                sExternalReceiver != null
+            if (allRegistered) {
+                sReceiversRegistered = true
+                val wirelessOn = isWirelessAdbEnabled(appCtx)
+                val livePort = if (wirelessOn) {
+                    KeepAlivePolicy.normalizeTlsPort(
+                        port = queryLiveTlsPortFromAdbService(allowSysPropFallback = true),
+                        wirelessEnabled = true,
+                    )
+                } else {
+                    0
+                }
+                updateState(immediate = true) {
+                    it.copy(
+                        broadcastReceiverRegistered = true,
+                        liveTlsPort = livePort,
+                    )
+                }
+            } else {
+                // 任一 Receiver 未成功注册时绝不置 sReceiversRegistered=true，稍后继续补齐
+                sHandler?.postDelayed({ bindSystemContextWithRetry(attempt = 0) }, INIT_RETRY_DELAY_MS)
+            }
         }
     }
 
@@ -603,8 +738,17 @@ class AdbxXposedModule : XposedModule() {
             when (action) {
                 AdbxContract.ACTION_INTERNAL_PING -> {
                     val nonce = intent.getStringExtra(AdbxContract.EXTRA_NONCE).orEmpty()
-                    val port = queryLiveTlsPortFromAdbService() ?: sStateSnapshot.liveTlsPort
-                    updateState { it.copy(lastPingNonce = nonce, liveTlsPort = port) }
+                    val wirelessOn = isWirelessAdbEnabled(context)
+                    val queriedPort = if (wirelessOn) {
+                        queryLiveTlsPortFromAdbService(allowSysPropFallback = true)
+                            ?: sStateSnapshot.liveTlsPort
+                    } else {
+                        0
+                    }
+                    val normalizedPort = KeepAlivePolicy.normalizeTlsPort(queriedPort, wirelessOn)
+                    updateState(immediate = true) {
+                        it.copy(lastPingNonce = nonce, liveTlsPort = normalizedPort)
+                    }
                 }
                 AdbxContract.ACTION_INTERNAL_SAVE_CONFIG -> {
                     val b64 = intent.getStringExtra(AdbxContract.EXTRA_CONFIG_B64) ?: return
@@ -630,7 +774,7 @@ class AdbxXposedModule : XposedModule() {
                 }
                 AdbxContract.ACTION_INTERNAL_CLEAR_LOGS -> {
                     sEventBuffer.clear()
-                    persistEvents(context)
+                    persistEvents(context, immediate = true)
                 }
             }
         }
@@ -641,11 +785,16 @@ class AdbxXposedModule : XposedModule() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     if (isWirelessAdbEnabled(context)) {
-                        armScreenOffTimerIfNeeded(context, reason = "锁屏触发延迟关闭倒计时")
+                        // 锁屏广播到达极短瞬间 PowerManager.isInteractive 可能尚未翻转，显式标记 screenOn=false
+                        armScreenOffTimerIfNeeded(
+                            ctx = context,
+                            reason = "锁屏触发延迟关闭倒计时",
+                            screenOnOverride = false,
+                        )
                     }
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    cancelScreenOffTimer(context, logIfCanceled = true)
+                    cancelScreenOffTimer(context, logIfCanceled = true, screenOnOverride = true)
                 }
                 AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM -> {
                     handleDelayedCloseAlarm(context)
@@ -753,7 +902,11 @@ class AdbxXposedModule : XposedModule() {
         }
     }
 
-    private fun armScreenOffTimerIfNeeded(ctx: Context, reason: String) {
+    private fun armScreenOffTimerIfNeeded(
+        ctx: Context,
+        reason: String,
+        screenOnOverride: Boolean? = null,
+    ) {
         val cfg = sCurrentConfig
         val nowElapsed = SystemClock.elapsedRealtime()
         val deadlineElapsed = KeepAlivePolicy.computeScreenOffDeadline(cfg, nowElapsed)
@@ -783,10 +936,15 @@ class AdbxXposedModule : XposedModule() {
             action = GuardEvent.ACTION_TIMER_ARMED,
             caller = "system_server",
             detail = "$reason：${cfg.screenOffDelayMinutes} 分钟后自动关闭",
+            screenOnOverride = screenOnOverride,
         )
     }
 
-    private fun cancelScreenOffTimer(ctx: Context, logIfCanceled: Boolean) {
+    private fun cancelScreenOffTimer(
+        ctx: Context,
+        logIfCanceled: Boolean,
+        screenOnOverride: Boolean? = null,
+    ) {
         val hadTimer = sScreenOffDeadlineElapsedMs != null
         sScreenOffDeadlineElapsedMs = null
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
@@ -802,6 +960,7 @@ class AdbxXposedModule : XposedModule() {
                 action = GuardEvent.ACTION_TIMER_CANCELED,
                 caller = "system_server",
                 detail = "屏幕已点亮，取消锁屏自动关闭倒计时",
+                screenOnOverride = screenOnOverride,
             )
         }
     }
@@ -852,6 +1011,14 @@ class AdbxXposedModule : XposedModule() {
     }
 
     private fun setWirelessAdbWithBypass(ctx: Context, enabled: Boolean) {
+        val wasEnabled = isWirelessAdbEnabled(ctx)
+        if (!enabled) {
+            cancelTlsPortFollowUp()
+            clearLiveTlsPortIfNeeded(immediate = true)
+        } else if (!wasEnabled) {
+            // 从关闭切到开启时立即清空可能残留的旧端口，避免 UI 在新端口上报前误显示上次端口
+            clearLiveTlsPortIfNeeded(immediate = true)
+        }
         sInternalBypass.set(true)
         try {
             Settings.Global.putInt(ctx.contentResolver, "adb_wifi_enabled", if (enabled) 1 else 0)
@@ -860,9 +1027,13 @@ class AdbxXposedModule : XposedModule() {
         } finally {
             sInternalBypass.set(false)
         }
+        if (enabled && !wasEnabled) {
+            scheduleTlsPortFollowUp(attempt = 0)
+        }
     }
 
     private fun stopActiveResourcesForHotReload() {
+        cancelTlsPortFollowUp()
         val handler = sHandler
         sHandler = null
         runCatching { handler?.removeCallbacksAndMessages(null) }
@@ -899,6 +1070,7 @@ class AdbxXposedModule : XposedModule() {
     private fun clearInMemoryStateForHotReload() {
         sInstalled = false
         sSettingsHooked = false
+        sSystemProvidersReady = false
         sMountedHookIds.clear()
         sSystemContext = null
         sSystemClassLoader = null
@@ -954,7 +1126,10 @@ class AdbxXposedModule : XposedModule() {
 
     private fun safeApiVersion(): Int = runCatching { apiVersion }.getOrDefault(102)
 
-    private fun updateState(transform: (HookStateSnapshot) -> HookStateSnapshot) {
+    private fun updateState(
+        immediate: Boolean = false,
+        transform: (HookStateSnapshot) -> HookStateSnapshot,
+    ) {
         sStateSnapshot = transform(sStateSnapshot).copy(
             bootId = BootId.current(),
             updatedAtEpochMs = System.currentTimeMillis(),
@@ -962,16 +1137,43 @@ class AdbxXposedModule : XposedModule() {
             hookFingerprint = HOOK_FINGERPRINT,
             hotReloadCount = sHotReloadCount,
         )
-        sSystemContext?.let { publishState(it) }
+        val ctx = sSystemContext ?: return
+        if (!sSystemProvidersReady) return
+        publishState(ctx, immediate = immediate)
     }
 
-    private fun publishState(ctx: Context) {
-        writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_HOOK_STATE, sStateSnapshot.encode())
+    /**
+     * 将 Hook 状态快照发布到 Settings.Global。
+     *
+     * ① 解决场景：避免在 SettingsProvider.mutateGlobalSetting / AdbService 等被 Hook 的系统热路径内
+     *    同步重入 SettingsProvider 写锁，同时合并同毫秒内的连续状态变更，降低 IPC 与 App 刷新开销。
+     * ② 保护边界：仅当已在 ADBToolGuard 专用线程且调用方要求立即回执（如 PING）时才同步落盘；
+     *    其余一律切到 sHandler 并去重合并（30ms 窗口）。
+     */
+    private fun publishState(ctx: Context, immediate: Boolean = false) {
+        if (!sSystemProvidersReady) return
+        val handler = sHandler
+        if (immediate && (handler == null || Thread.currentThread() === sHandlerThread)) {
+            handler?.removeCallbacks(sPublishStateRunnable)
+            writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_HOOK_STATE, sStateSnapshot.encode())
+            return
+        }
+        if (handler != null) {
+            handler.removeCallbacks(sPublishStateRunnable)
+            handler.postDelayed(sPublishStateRunnable, STATE_PUBLISH_COALESCE_MS)
+        } else {
+            writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_HOOK_STATE, sStateSnapshot.encode())
+        }
     }
 
-    private fun recordEvent(action: String, caller: String, detail: String) {
+    private fun recordEvent(
+        action: String,
+        caller: String,
+        detail: String,
+        screenOnOverride: Boolean? = null,
+    ) {
         val ctx = sSystemContext
-        val screenOn = ctx?.let { isScreenInteractive(it) } ?: true
+        val screenOn = screenOnOverride ?: ctx?.let { isScreenInteractive(it) } ?: true
         sEventBuffer.add(
             GuardEvent(
                 timestampMs = System.currentTimeMillis(),
@@ -984,11 +1186,75 @@ class AdbxXposedModule : XposedModule() {
         while (sEventBuffer.size > GuardEvent.MAX_EVENTS) {
             sEventBuffer.removeAt(0)
         }
-        if (ctx != null) persistEvents(ctx)
+        if (ctx != null && sSystemProvidersReady) persistEvents(ctx)
     }
 
-    private fun persistEvents(ctx: Context) {
-        writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_EVENTS, GuardEvent.encodeList(sEventBuffer.toList()))
+    private fun persistEvents(ctx: Context, immediate: Boolean = false) {
+        if (!sSystemProvidersReady) return
+        val handler = sHandler
+        if (immediate && (handler == null || Thread.currentThread() === sHandlerThread)) {
+            handler?.removeCallbacks(sPersistEventsRunnable)
+            writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_EVENTS, GuardEvent.encodeList(sEventBuffer.toList()))
+            return
+        }
+        if (handler != null) {
+            handler.removeCallbacks(sPersistEventsRunnable)
+            handler.postDelayed(sPersistEventsRunnable, EVENT_PERSIST_COALESCE_MS)
+        } else {
+            writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_EVENTS, GuardEvent.encodeList(sEventBuffer.toList()))
+        }
+    }
+
+    private fun clearLiveTlsPortIfNeeded(immediate: Boolean = false) {
+        if (sStateSnapshot.liveTlsPort != 0) {
+            updateState(immediate = immediate) { it.copy(liveTlsPort = 0) }
+        }
+    }
+
+    private fun cancelTlsPortFollowUp() {
+        val prev = sPortFollowUpRunnable
+        sPortFollowUpRunnable = null
+        if (prev != null) {
+            sHandler?.removeCallbacks(prev)
+        }
+    }
+
+    /**
+     * 无线调试开启后的轻量级异步端口跟进探测。
+     *
+     * ① 解决场景：无线调试开启瞬间 adbd 需数百毫秒绑定随机端口并写回属性，若部分 OEM 路径未及时触发
+     *    AdbService.broadcastPortInfo 或 App 在端口就绪前已完成刷新，UI 会长时间停留在“等待 TLS 端口”。
+     * ② 保护边界：最多探测 4 次（300ms / 500ms / 900ms / 1500ms，总计约 3.2s）；首次仅信任
+     *    AdbService 实时字段（排除关闭前可能尚未清除的 service.adb.tls.port 瞬态），一旦 broadcastPortInfo
+     *    已送达有效端口或无线调试已关闭立即停止，零常驻轮询开销。
+     */
+    private fun scheduleTlsPortFollowUp(attempt: Int) {
+        val handler = sHandler ?: return
+        if (attempt >= PORT_FOLLOWUP_DELAYS_MS.size) {
+            sPortFollowUpRunnable = null
+            return
+        }
+        cancelTlsPortFollowUp()
+        val runnable = Runnable {
+            sPortFollowUpRunnable = null
+            val ctx = sSystemContext ?: return@Runnable
+            if (!isWirelessAdbEnabled(ctx)) {
+                clearLiveTlsPortIfNeeded()
+                return@Runnable
+            }
+            if (sStateSnapshot.liveTlsPort in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) {
+                return@Runnable
+            }
+            val queried = queryLiveTlsPortFromAdbService(allowSysPropFallback = attempt >= 1)
+            val normalized = KeepAlivePolicy.normalizeTlsPort(queried, wirelessEnabled = true)
+            if (normalized > 0) {
+                updateState(immediate = true) { it.copy(liveTlsPort = normalized) }
+            } else {
+                scheduleTlsPortFollowUp(attempt + 1)
+            }
+        }
+        sPortFollowUpRunnable = runnable
+        handler.postDelayed(runnable, PORT_FOLLOWUP_DELAYS_MS[attempt])
     }
 
     private fun reloadConfig(ctx: Context) {
@@ -1008,13 +1274,65 @@ class AdbxXposedModule : XposedModule() {
         }
     }
 
-    private fun queryLiveTlsPortFromAdbService(): Int? {
-        val svc = sAdbServiceInstance ?: return null
+    /**
+     * 在 system_server 内多源查询无线调试实时 TLS 端口：
+     * 1. 优先调 AdbService.getAdbWirelessPort()；
+     * 2. 回退读取 AdbService.mConnectionPort (AtomicInteger)；
+     * 3. 可选回退读取 SystemProperties.getInt("service.adb.tls.port", -1)（system_server 原生具备读取权限）。
+     */
+    private fun queryLiveTlsPortFromAdbService(allowSysPropFallback: Boolean = false): Int? {
+        val svc = sAdbServiceInstance
+        if (svc != null) {
+            val fromMethod = runCatching {
+                val m = findDeclaredMethod(svc.javaClass, "getAdbWirelessPort") ?: return@runCatching null
+                m.invoke(svc) as? Int
+            }.getOrNull()
+            if (fromMethod != null) {
+                return if (fromMethod in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) fromMethod else 0
+            }
+            val fromAtomic = runCatching {
+                val atomic = getFieldValue(svc, "mConnectionPort") as? java.util.concurrent.atomic.AtomicInteger
+                atomic?.get()
+            }.getOrNull()
+            if (fromAtomic != null) {
+                return if (fromAtomic in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) fromAtomic else 0
+            }
+        }
+        if (allowSysPropFallback) {
+            val fromProp = readTlsPortSystemProperty()
+            if (fromProp != null) {
+                return if (fromProp in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) fromProp else 0
+            }
+        }
+        return null
+    }
+
+    private fun readTlsPortSystemProperty(): Int? = runCatching {
+        val spClass = Class.forName("android.os.SystemProperties")
+        val getInt = spClass.getDeclaredMethod(
+            "getInt",
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        ).apply { isAccessible = true }
+        getInt.invoke(null, "service.adb.tls.port", -1) as? Int
+    }.getOrNull()
+
+    /**
+     * 无副作用探测 ActivityManager / ContentService 与 SettingsProvider 是否已完成开机安装。
+     */
+    private fun isSystemServicesReady(ctx: Context): Boolean {
+        val servicesPublished = runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val checkService = smClass.getDeclaredMethod("checkService", String::class.java)
+                .apply { isAccessible = true }
+            checkService.invoke(null, "activity") != null &&
+                checkService.invoke(null, "content") != null
+        }.getOrDefault(false)
+        if (!servicesPublished) return false
         return runCatching {
-            val m = findDeclaredMethod(svc.javaClass, "getAdbWirelessPort") ?: return null
-            val port = m.invoke(svc) as? Int ?: 0
-            if (port in 1024..65535) port else 0
-        }.getOrNull()
+            Settings.Global.getString(ctx.contentResolver, "adb_wifi_enabled")
+            true
+        }.getOrDefault(false)
     }
 
     private fun buildAlarmPendingIntent(ctx: Context): PendingIntent? = runCatching {
@@ -1040,14 +1358,25 @@ class AdbxXposedModule : XposedModule() {
         }
     }
 
+    private fun readAdbConnectionBssid(receiverObj: Any): String? = runCatching {
+        val handler = getFieldValue(receiverObj, "this\$1") ?: return null
+        val manager = getFieldValue(handler, "this\$0") ?: return null
+        val connInfo = getFieldValue(manager, "mAdbConnectionInfo") ?: return null
+        synchronized(connInfo) {
+            (findDeclaredMethod(connInfo.javaClass, "getBSSID")?.invoke(connInfo) as? String)
+                ?: (getFieldValue(connInfo, "mBssid") as? String)
+        }
+    }.getOrNull()
+
     private fun tryUpdateAdbConnectionBssid(receiverObj: Any, newBssid: String): Boolean {
         return runCatching {
             val handler = getFieldValue(receiverObj, "this\$1") ?: return false
             val manager = getFieldValue(handler, "this\$0") ?: return false
             val connInfo = getFieldValue(manager, "mAdbConnectionInfo") ?: return false
             synchronized(connInfo) {
-                val oldBssid = findDeclaredMethod(connInfo.javaClass, "getBSSID")?.invoke(connInfo) as? String
-                if (oldBssid == newBssid) return false
+                val oldBssid = (findDeclaredMethod(connInfo.javaClass, "getBSSID")?.invoke(connInfo) as? String)
+                    ?: (getFieldValue(connInfo, "mBssid") as? String)
+                if (oldBssid.equals(newBssid, ignoreCase = true)) return true
                 setFieldValue(connInfo, "mBssid", newBssid)
                 true
             }
@@ -1111,9 +1440,14 @@ class AdbxXposedModule : XposedModule() {
         private const val MAX_INIT_RETRY = 15
         private const val INIT_RETRY_DELAY_MS = 3_000L
         private const val HOT_RELOAD_JOIN_TIMEOUT_MS = 500L
+        private const val STATE_PUBLISH_COALESCE_MS = 30L
+        private const val EVENT_PERSIST_COALESCE_MS = 80L
+        private const val ADB_TRANSPORT_WIFI: Byte = 1
+        private val PORT_FOLLOWUP_DELAYS_MS = longArrayOf(300L, 500L, 900L, 1_500L)
 
         const val HOOK_ID_ADB_SYSTEM_READY = "adbtool_adb_system_ready"
         const val HOOK_ID_ADB_PORT_INFO = "adbtool_adb_port_info"
+        const val HOOK_ID_ADB_SET_ENABLED = "adbtool_adb_set_enabled"
         const val HOOK_ID_WIFI_RECEIVER = "adbtool_wifi_receiver"
         const val HOOK_ID_SETTINGS_MUTATE_PREFIX = "adbtool_settings_mutate_"
 
@@ -1134,6 +1468,7 @@ class AdbxXposedModule : XposedModule() {
         @Volatile private var sIsSystemServer: Boolean = false
         @Volatile private var sInstalled: Boolean = false
         @Volatile private var sSettingsHooked: Boolean = false
+        @Volatile private var sSystemProvidersReady: Boolean = false
         @Volatile private var sReceiversRegistered: Boolean = false
         @Volatile private var sHotReloadCount: Int = 0
 
@@ -1150,10 +1485,41 @@ class AdbxXposedModule : XposedModule() {
 
         @Volatile private var sHandlerThread: HandlerThread? = null
         @Volatile private var sHandler: Handler? = null
+        @Volatile private var sPortFollowUpRunnable: Runnable? = null
         @Volatile private var sConfigObserver: ContentObserver? = null
         @Volatile private var sInternalReceiver: BroadcastReceiver? = null
         @Volatile private var sLifecycleReceiver: BroadcastReceiver? = null
         @Volatile private var sExternalReceiver: BroadcastReceiver? = null
+
+        private val sPublishStateRunnable = Runnable {
+            val ctx = sSystemContext ?: return@Runnable
+            if (!sSystemProvidersReady) return@Runnable
+            val identity = Binder.clearCallingIdentity()
+            try {
+                Settings.Global.putString(ctx.contentResolver, AdbxContract.GLOBAL_KEY_HOOK_STATE, sStateSnapshot.encode())
+            } catch (t: Throwable) {
+                runCatching { Log.e(AdbxContract.TAG, "async publishState failed", t) }
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
+
+        private val sPersistEventsRunnable = Runnable {
+            val ctx = sSystemContext ?: return@Runnable
+            if (!sSystemProvidersReady) return@Runnable
+            val identity = Binder.clearCallingIdentity()
+            try {
+                Settings.Global.putString(
+                    ctx.contentResolver,
+                    AdbxContract.GLOBAL_KEY_EVENTS,
+                    GuardEvent.encodeList(sEventBuffer.toList()),
+                )
+            } catch (t: Throwable) {
+                runCatching { Log.e(AdbxContract.TAG, "async persistEvents failed", t) }
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
+        }
 
         private val sMountedHookIds = LinkedHashSet<String>()
         private val sEventBuffer = CopyOnWriteArrayList<GuardEvent>()

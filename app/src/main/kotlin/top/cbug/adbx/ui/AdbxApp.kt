@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -40,6 +41,8 @@ import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Link
 import io.github.suqi8.coui.kmp.icon.extended.More
 import io.github.suqi8.coui.kmp.icon.extended.Tune
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.cbug.adbx.core.AdbxConfig
 import top.cbug.adbx.core.AdbxContract
@@ -60,6 +63,8 @@ fun AdbxApp() {
     var config by remember { mutableStateOf(AdbRepository.loadConfig(context)) }
     var liveState by remember { mutableStateOf(LiveAdbState()) }
     var busy by remember { mutableStateOf(false) }
+    var debouncedRefreshJob by remember { mutableStateOf<Job?>(null) }
+    var pendingAutoCopyOnPortReady by remember { mutableStateOf(false) }
 
     fun showTip(msg: String) {
         scope.launch {
@@ -87,8 +92,20 @@ fun AdbxApp() {
             )
             liveState = state
             if (autoCopyIfConfigured && config.autoCopyAddress && state.primaryAddress.isNotBlank()) {
+                pendingAutoCopyOnPortReady = false
                 copyText("ADB 地址", state.primaryAddress, "已自动复制：${state.primaryAddress}")
             }
+        }
+    }
+
+    /**
+     * 对高频 Settings.Global 变更做 150ms 防抖合并，避免短时间内连续触发多次 Root `ss -tlnp`。
+     */
+    fun scheduleDebouncedRefresh() {
+        debouncedRefreshJob?.cancel()
+        debouncedRefreshJob = scope.launch {
+            delay(150L)
+            refreshAll(withPing = false)
         }
     }
 
@@ -118,24 +135,70 @@ fun AdbxApp() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    // 当无线调试已开启且尚未拿到 TLS 端口时，做有限次轻量自动复查（350/550/900/1400ms），
+    // 拿到端口或开关关闭/离开页面即自动取消，彻底消除一直停在“等待 TLS 端口”的困扰。
+    LaunchedEffect(liveState.hookAlive, liveState.wirelessTlsEnabled, liveState.tlsPort) {
+        if (!liveState.hookAlive || !liveState.wirelessTlsEnabled || liveState.tlsPort != null) {
+            return@LaunchedEffect
+        }
+        val delaysMs = longArrayOf(350L, 550L, 900L, 1_400L)
+        for ((idx, waitMs) in delaysMs.withIndex()) {
+            delay(waitMs)
+            val state = AdbRepository.inspectLiveState(
+                context = context,
+                withPing = idx >= 1,
+                forceRootProbe = false,
+            )
+            liveState = state
+            if (!state.wirelessTlsEnabled || state.tlsPort != null) {
+                if (pendingAutoCopyOnPortReady && config.autoCopyAddress && state.primaryAddress.isNotBlank()) {
+                    pendingAutoCopyOnPortReady = false
+                    copyText("ADB 地址", state.primaryAddress, "已自动复制：${state.primaryAddress}")
+                }
+                break
+            }
+        }
+    }
+
     DisposableEffect(context) {
         val handler = Handler(Looper.getMainLooper())
+        val eventsUri = Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_EVENTS)
+        val configUri = Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_CONFIG)
+        // ① 解决场景：此前任意 Settings.Global 键变化都会无差别触发 inspectLiveState()（含 su -c ss -tlnp），
+        //    单次状态变更写 3 个键会并发 fork 多次 Root 进程。
+        // ② 分流边界：仅日志键变更时只读 recentEvents（零子进程）；仅配置键变更时同步配置；
+        //    其余状态键（adb_wifi_enabled / hook_state）经 150ms 防抖合并后刷新。
         val contentObserver = object : ContentObserver(handler) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                when (uri) {
+                    eventsUri -> {
+                        liveState = liveState.copy(recentEvents = AdbRepository.readEvents(context))
+                    }
+                    configUri -> {
+                        config = AdbRepository.loadConfig(context)
+                    }
+                    else -> {
+                        scheduleDebouncedRefresh()
+                    }
+                }
+            }
+
             override fun onChange(selfChange: Boolean) {
-                refreshAll(withPing = false)
+                scheduleDebouncedRefresh()
             }
         }
         val cr = context.contentResolver
         val uris = listOf(
             Settings.Global.getUriFor("adb_wifi_enabled"),
             Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_HOOK_STATE),
-            Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_EVENTS),
-            Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_CONFIG),
+            eventsUri,
+            configUri,
         )
         uris.forEach { uri ->
             runCatching { cr.registerContentObserver(uri, false, contentObserver) }
         }
         onDispose {
+            debouncedRefreshJob?.cancel()
             runCatching { cr.unregisterContentObserver(contentObserver) }
         }
     }
@@ -216,8 +279,10 @@ fun AdbxApp() {
                             busy = false
                             if (ok) {
                                 showTip(if (target) "已开启无线调试" else "已关闭无线调试")
+                                pendingAutoCopyOnPortReady = target && config.autoCopyAddress
                                 refreshAll(withPing = false, autoCopyIfConfigured = target)
                             } else {
+                                pendingAutoCopyOnPortReady = false
                                 showTip("切换失败，请确认已在 LSPosed 启用 ADB Tool 并重启")
                                 refreshAll(withPing = false)
                             }

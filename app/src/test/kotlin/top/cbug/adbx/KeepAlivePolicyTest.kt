@@ -173,4 +173,50 @@ class KeepAlivePolicyTest {
         assertTrue(KeepAlivePolicy.shouldHotReloadForFingerprint("a1b2c3d4", null))
         assertTrue(KeepAlivePolicy.shouldHotReloadForFingerprint("a1b2c3d4", ""))
     }
+
+    @Test
+    fun bssidTransitionPassesThroughWhenUnchangedOrUninitialized() {
+        // 刚开启无线调试时 oldBssid 尚未写入，或粘性广播 BSSID 未变（含大小写差异）：一律放行，绝不误拦截
+        assertEquals(
+            KeepAlivePolicy.BssidTransitionAction.PASS_THROUGH,
+            KeepAlivePolicy.evaluateBssidTransition(null, "aa:bb:cc:dd:ee:ff", allowBssidRoam = true),
+        )
+        assertEquals(
+            KeepAlivePolicy.BssidTransitionAction.PASS_THROUGH,
+            KeepAlivePolicy.evaluateBssidTransition("", "aa:bb:cc:dd:ee:ff", allowBssidRoam = false),
+        )
+        assertEquals(
+            KeepAlivePolicy.BssidTransitionAction.PASS_THROUGH,
+            KeepAlivePolicy.evaluateBssidTransition("aa:bb:cc:dd:ee:ff", "AA:BB:CC:DD:EE:FF", allowBssidRoam = true),
+        )
+        assertEquals(
+            KeepAlivePolicy.BssidTransitionAction.PASS_THROUGH,
+            KeepAlivePolicy.evaluateBssidTransition("aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff", allowBssidRoam = false),
+        )
+    }
+
+    @Test
+    fun bssidTransitionHandlesRealRoamAccordingToConfig() {
+        // 真实 BSSID 切换且允许漫游保持：同步更新 mBssid 后放行
+        assertEquals(
+            KeepAlivePolicy.BssidTransitionAction.UPDATE_AND_ALLOW,
+            KeepAlivePolicy.evaluateBssidTransition("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", allowBssidRoam = true),
+        )
+        // 真实 BSSID 切换但关闭漫游保持：拦截防止断开无线调试
+        assertEquals(
+            KeepAlivePolicy.BssidTransitionAction.BLOCK_CHANGE,
+            KeepAlivePolicy.evaluateBssidTransition("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", allowBssidRoam = false),
+        )
+    }
+
+    @Test
+    fun normalizeTlsPortClearsPortWhenWirelessDisabledOrInvalid() {
+        assertEquals(0, KeepAlivePolicy.normalizeTlsPort(45643, wirelessEnabled = false))
+        assertEquals(0, KeepAlivePolicy.normalizeTlsPort(-1, wirelessEnabled = true))
+        assertEquals(0, KeepAlivePolicy.normalizeTlsPort(0, wirelessEnabled = true))
+        assertEquals(0, KeepAlivePolicy.normalizeTlsPort(80, wirelessEnabled = true))
+        assertEquals(0, KeepAlivePolicy.normalizeTlsPort(70000, wirelessEnabled = true))
+        assertEquals(0, KeepAlivePolicy.normalizeTlsPort(null, wirelessEnabled = true))
+        assertEquals(45643, KeepAlivePolicy.normalizeTlsPort(45643, wirelessEnabled = true))
+    }
 }

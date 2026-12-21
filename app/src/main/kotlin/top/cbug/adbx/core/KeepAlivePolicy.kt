@@ -28,6 +28,25 @@ object KeepAlivePolicy {
         BLOCK_KEEP_ALIVE,
     }
 
+    /**
+     * Wi-Fi NETWORK_STATE_CHANGED 广播到达 AdbDebuggingManager 时的 BSSID 变更判定结果。
+     *
+     * ① 解决场景：AdbDebuggingManager 注册监听后会立刻收到粘性广播，或正常 Wi-Fi 状态更新时
+     *    BSSID 根本未变（oldBssid == newBssid），以及刚开启无线调试时 mAdbConnectionInfo.mBssid
+     *    尚未写入（oldBssid 为空）。旧逻辑把这些情况误判成“漫游更新失败”并写入虚假 BLOCKED 日志、
+     *    吞掉系统正常广播。
+     * ② 判断边界：仅当 oldBssid 非空且与 newBssid（忽略大小写与首尾空白）确实不同时，才视为真实漫游。
+     * ③ 兜底策略：若开启了 allowBssidRoam，由调用方尝试同步写入 mBssid；同步失败时回退为拦截。
+     */
+    enum class BssidTransitionAction {
+        /** BSSID 未变化或连接信息尚未初始化：直接放行原广播，不拦截、不记日志 */
+        PASS_THROUGH,
+        /** 真实发生 BSSID 漫游且允许漫游保持：尝试同步更新 mBssid 后放行 */
+        UPDATE_AND_ALLOW,
+        /** 真实发生 BSSID 漫游但未开启漫游保持：直接拦截防止系统关闭无线调试 */
+        BLOCK_CHANGE,
+    }
+
     data class DisableRequest(
         val callerPackage: String,
         val callingUid: Int,
@@ -131,6 +150,40 @@ object KeepAlivePolicy {
         val installed = installedFingerprint?.trim().orEmpty()
         if (current.isEmpty() || installed.isEmpty()) return true
         return current != installed
+    }
+
+    /**
+     * 评估 Wi-Fi BSSID 变更处理策略（纯函数，便于单测验证全部边界条件）。
+     */
+    fun evaluateBssidTransition(
+        oldBssid: String?,
+        newBssid: String?,
+        allowBssidRoam: Boolean,
+    ): BssidTransitionAction {
+        val prev = oldBssid?.trim().orEmpty()
+        val next = newBssid?.trim().orEmpty()
+        // 连接信息尚未记录旧 BSSID（刚开启无线调试），或 BSSID 实际未变化，均不属于漫游断连场景
+        if (prev.isEmpty() || next.isEmpty() || prev.equals(next, ignoreCase = true)) {
+            return BssidTransitionAction.PASS_THROUGH
+        }
+        return if (allowBssidRoam) {
+            BssidTransitionAction.UPDATE_AND_ALLOW
+        } else {
+            BssidTransitionAction.BLOCK_CHANGE
+        }
+    }
+
+    /**
+     * 规范化 system_server Hook 发布的无线调试 TLS 端口值。
+     *
+     * ① 解决场景：AOSP AdbService.setAdbEnabled(false, WIFI) 不会回调 broadcastPortInfo(-1)，
+     *    导致关闭无线调试后旧端口残留在快照里，再次开启时 UI 瞬间展示上次旧端口。
+     * ② 判断边界：只要无线调试开关为关闭，或端口不在 1024..65535 合法范围，一律归零（0）。
+     */
+    fun normalizeTlsPort(port: Int?, wirelessEnabled: Boolean): Int {
+        if (!wirelessEnabled) return 0
+        val p = port ?: return 0
+        return if (p in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) p else 0
     }
 
     /**
