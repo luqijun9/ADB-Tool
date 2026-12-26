@@ -196,6 +196,7 @@ jobs:
             keystore="$RUNNER_TEMP/release.jks"
             printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$keystore"
             "$apksigner" sign \
+              --v4-signing-enabled false \
               --ks "$keystore" \
               --ks-pass "pass:${SIGNING_STORE_PASSWORD}" \
               --ks-key-alias "${SIGNING_KEY_ALIAS}" \
@@ -211,6 +212,7 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=ADB Tool CI,O=ADB Tool,C=CN"
             "$apksigner" sign \
+              --v4-signing-enabled false \
               --ks "$keystore" \
               --ks-pass pass:android \
               --ks-key-alias androiddebugkey \
