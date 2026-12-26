@@ -84,7 +84,7 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "开启无线调试",
                 action = AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
-                extrasHint = "零后台直达 system_server｜可选 extra：delay_minutes(Int), token",
+                extrasHint = "零后台直达 system_server；状态异常自动软重开｜可选 extra：force_refresh(Boolean), delay_minutes(Int), token",
                 shellCommand = BroadcastCommandBuilder.buildShellCommand(
                     AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
                     config,
@@ -129,7 +129,7 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "统一设置开关（参数化）",
                 action = AdbxContract.ACTION_SET_WIRELESS_ADB,
-                extrasHint = "必填 extra：enabled=true/false（兼容 1/0）｜可选 delay_minutes, token",
+                extrasHint = "必填 extra：enabled=true/false（兼容 1/0）｜可选 force_refresh(Boolean), delay_minutes, token",
                 shellCommand = BroadcastCommandBuilder.buildShellCommand(
                     AdbxContract.ACTION_SET_WIRELESS_ADB,
                     config,

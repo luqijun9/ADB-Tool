@@ -47,6 +47,32 @@ object KeepAlivePolicy {
         BLOCK_CHANGE,
     }
 
+    /**
+     * Wi-Fi 连接状态快照（供纯函数评估网络变动与状态分裂自愈）。
+     */
+    data class WifiNetworkSnapshot(
+        val connected: Boolean = false,
+        val bssid: String = "",
+        val ssid: String = "",
+        val lanIp: String = "",
+    )
+
+    /**
+     * Wi-Fi 网络状态变化或就绪时的无线调试自愈/刷新动作。
+     */
+    enum class WifiRecoveryAction {
+        /** 无需操作 */
+        NONE,
+        /** 修复状态分裂：Settings.Global.adb_wifi_enabled=1 但 AdbDebuggingManager 未激活（如开机早期拦截导致） */
+        RECOVER_SPLIT_STATE,
+        /** Wi-Fi 从断连/休眠恢复后软重开 TLS，刷新 mDNS 公告 */
+        BOUNCE_AFTER_DISCONNECT,
+        /** 局域网 IPv4 变化后软重开 TLS，刷新 mDNS 公告 */
+        BOUNCE_ON_IP_CHANGE,
+        /** Mesh/双频 BSSID 漫游后软重开 TLS，换端口并重发 mDNS 使电脑端自动回连 */
+        BOUNCE_ON_BSSID_ROAM,
+    }
+
     data class DisableRequest(
         val callerPackage: String,
         val callingUid: Int,
@@ -184,6 +210,113 @@ object KeepAlivePolicy {
         if (!wirelessEnabled) return 0
         val p = port ?: return 0
         return if (p in AdbxConfig.MIN_PORT..AdbxConfig.MAX_PORT) p else 0
+    }
+
+    /**
+     * 评估 Wi-Fi 连接就绪/变动时是否需要执行无线调试软重开（0 → 1）以自愈或刷新 mDNS。
+     *
+     * ① 解决场景：
+     *    - 开机/软重启早期 Wi-Fi 尚未就绪，AdbDebuggingManager 尝试写 adb_wifi_enabled=0 被模块拦截后，
+     *      会留下 Settings=1 但 AdbDebuggingManager.mAdbWifiEnabled=false 的半残分裂状态；
+     *    - Mesh/多频 BSSID 漫游或 Wi-Fi 休眠重连后，若原有 TCP 连接被网络震断且 adbd 未换端口重发 mDNS，
+     *      电脑端 adb（openscreen mDNS 缓存）不会主动重连旧端口。
+     * ② 前置假设与保护边界：
+     *    - 仅在无线调试开关已开启且当前 Wi-Fi 已连接并具备有效 BSSID 时才触发；
+     *    - 受冷却窗口（cooldownMs）约束，防止弱网/AP 抖动导致无限循环重启 adbd；
+     *    - 状态分裂自愈（RECOVER_SPLIT_STATE）不受 autoRefreshOnNetworkChange 开关限制，
+     *      因为它是修复模块拦截引发的系统内部状态不一致；其余网络变动刷新受该开关控制。
+     * ③ 兜底策略：若反射读取 debuggingManagerActive 失败（传入 null），不会误判为分裂，仅按正常网络变动评估。
+     */
+    fun evaluateWifiRecovery(
+        config: AdbxConfig,
+        wirelessEnabled: Boolean,
+        debuggingManagerActive: Boolean?,
+        previous: WifiNetworkSnapshot?,
+        current: WifiNetworkSnapshot,
+        nowElapsedMs: Long,
+        lastBounceElapsedMs: Long,
+        cooldownMs: Long,
+    ): WifiRecoveryAction {
+        if (!wirelessEnabled || !current.connected) return WifiRecoveryAction.NONE
+        val currBssid = current.bssid.trim()
+        if (currBssid.isEmpty()) return WifiRecoveryAction.NONE
+
+        val inCooldown = lastBounceElapsedMs > 0L && (nowElapsedMs - lastBounceElapsedMs) < cooldownMs
+        if (inCooldown) return WifiRecoveryAction.NONE
+
+        // 1. 最高优先级：检测并自愈 Settings=1 但 AdbDebuggingManager 未激活的状态分裂
+        if (debuggingManagerActive == false) {
+            return WifiRecoveryAction.RECOVER_SPLIT_STATE
+        }
+
+        if (!config.guardEnabled || !config.autoRefreshOnNetworkChange) {
+            return WifiRecoveryAction.NONE
+        }
+
+        val prev = previous ?: return WifiRecoveryAction.NONE
+
+        // 2. Wi-Fi 从断连/休眠恢复连上
+        if (!prev.connected) {
+            return WifiRecoveryAction.BOUNCE_AFTER_DISCONNECT
+        }
+
+        // 3. 局域网 IPv4 地址变化（旧 mDNS 公告已失效）
+        val prevIp = prev.lanIp.trim()
+        val currIp = current.lanIp.trim()
+        if (prevIp.isNotEmpty() && currIp.isNotEmpty() && prevIp != currIp) {
+            return WifiRecoveryAction.BOUNCE_ON_IP_CHANGE
+        }
+
+        // 4. BSSID 漫游（Mesh/双频切换，电脑旧 TCP 易断且不会自动重连旧缓存端口）
+        val prevBssid = prev.bssid.trim()
+        if (prevBssid.isNotEmpty() && !prevBssid.equals(currBssid, ignoreCase = true)) {
+            return WifiRecoveryAction.BOUNCE_ON_BSSID_ROAM
+        }
+
+        return WifiRecoveryAction.NONE
+    }
+
+    /**
+     * 判断执行自动软重开前，当前 AP BSSID 是否安全可执行（或可自动加入同 SSID 信任列表）。
+     *
+     * ① 解决场景：AOSP AdbDebuggingHandler.verifyWifiNetwork 仅按 BSSID 校验 AdbKeyStore，
+     *    同 SSID 的 Mesh 节点/另一频段 AP 若未单独信任过，直接 0→1 软重开会触发确认弹窗并把开关置 0。
+     * ② 安全边界：
+     *    - 若 BSSID 本身已在信任列表，直接允许；
+     *    - 若未在信任列表，**仅当**允许漫游保持且新旧 SSID 均非空且完全一致（确属同一 Wi-Fi 下的 AP 切换）
+     *      时才允许先写入信任列表再软重开；绝不自动信任陌生 SSID。
+     */
+    fun shouldTrustBssidForBounce(
+        isAlreadyTrusted: Boolean?,
+        allowBssidRoam: Boolean,
+        previousSsid: String?,
+        currentSsid: String?,
+    ): Boolean {
+        if (isAlreadyTrusted == true) return true
+        if (!allowBssidRoam) return false
+        val prev = previousSsid?.trim().orEmpty()
+        val curr = currentSsid?.trim().orEmpty()
+        return prev.isNotEmpty() && curr.isNotEmpty() && prev == curr
+    }
+
+    /**
+     * 判断收到外部「开启无线调试」广播时，若开关本来已是开启状态，是否需要升级为 0→1 软重开。
+     *
+     * ① 解决场景：当设备处于状态分裂、端口未就绪或电脑断连卡住时，重复写入 adb_wifi_enabled=1
+     *    被 AOSP 视为无变化而空返回；同时又不能在正常健康连接时无条件断连正在调试的会话。
+     * ② 判断边界：仅当无线调试原本已开启，且满足「显式要求 force_refresh=true」「状态分裂」
+     *    或「当前无有效 TLS 端口」三者之一时执行软重开。
+     */
+    fun shouldBounceOnEnableBroadcast(
+        wasWirelessEnabled: Boolean,
+        forceRefreshExtra: Boolean,
+        debuggingManagerActive: Boolean?,
+        liveTlsPort: Int,
+    ): Boolean {
+        if (!wasWirelessEnabled) return false
+        if (forceRefreshExtra) return true
+        if (debuggingManagerActive == false) return true
+        return normalizeTlsPort(liveTlsPort, wirelessEnabled = true) == 0
     }
 
     /**

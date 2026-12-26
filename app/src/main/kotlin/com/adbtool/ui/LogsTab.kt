@@ -124,6 +124,7 @@ fun LogsTab(
                     val (badgeLabel, badgeColor) = when (e.action) {
                         GuardEvent.ACTION_BLOCKED -> "已拦截" to colors.success
                         GuardEvent.ACTION_ROAM_KEPT -> "漫游保活" to colors.blue
+                        GuardEvent.ACTION_AUTO_REFRESH -> "自动刷新" to colors.mint
                         GuardEvent.ACTION_DELAYED_CLOSE -> "到期关闭" to colors.orange
                         GuardEvent.ACTION_TIMER_ARMED -> "开始倒计时" to colors.violet
                         GuardEvent.ACTION_TIMER_CANCELED -> "取消倒计时" to colors.labelSecondary

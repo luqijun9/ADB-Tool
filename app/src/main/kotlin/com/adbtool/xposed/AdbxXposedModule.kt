@@ -9,7 +9,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.NetworkInfo
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -23,6 +26,7 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import java.lang.reflect.Method
+import java.net.Inet4Address
 import java.util.concurrent.CopyOnWriteArrayList
 import com.adbtool.BuildConfig
 import com.adbtool.core.AdbxConfig
@@ -536,8 +540,12 @@ class AdbxXposedModule : XposedModule() {
 
         if (!isDisabling) {
             if (value == "1" && ctx != null) {
+                val preserveTimer = sPreserveTimerOnBypass.get() == true
+                if (!preserveTimer) {
+                    sBounceCanceledByUser = false
+                }
                 sHandler?.post {
-                    if (!screenOn) {
+                    if (!screenOn && (!preserveTimer || sScreenOffDeadlineElapsedMs == null)) {
                         armScreenOffTimerIfNeeded(ctx, reason = "锁屏下开启无线调试")
                     }
                     // 若开启瞬间快照里还是 0 或来自外部设置页开启，安排轻量端口跟进（不阻塞 mutateGlobalSetting）
@@ -550,6 +558,7 @@ class AdbxXposedModule : XposedModule() {
         }
 
         val bypass = sInternalBypass.get() == true
+        val preserveTimer = bypass && sPreserveTimerOnBypass.get() == true
         val decision = KeepAlivePolicy.evaluateDisable(
             config = sCurrentConfig,
             req = KeepAlivePolicy.DisableRequest(
@@ -574,7 +583,11 @@ class AdbxXposedModule : XposedModule() {
 
         if (ctx != null) {
             sHandler?.post {
-                cancelScreenOffTimer(ctx, logIfCanceled = false)
+                if (!preserveTimer) {
+                    // 真实关闭（手动/广播/倒计时到期）必须立刻中止任何挂起的软重开任务，绝不复活用户关掉的开关
+                    cancelPendingWifiBounce(canceledByUser = true)
+                    cancelScreenOffTimer(ctx, logIfCanceled = false)
+                }
                 cancelTlsPortFollowUp()
                 clearLiveTlsPortIfNeeded()
             }
@@ -665,13 +678,15 @@ class AdbxXposedModule : XposedModule() {
                 }.onFailure { logErr("register internalReceiver failed", it) }
             }
 
-            // 3. 系统生命周期广播（锁屏/亮屏 + 延迟关闭闹钟）
+            // 3. 系统生命周期广播（锁屏/亮屏 + 延迟关闭闹钟 + 独立 Wi-Fi 状态自愈监听）
             if (sLifecycleReceiver == null) {
                 runCatching {
                     val lifecycleFilter = IntentFilter().apply {
                         addAction(Intent.ACTION_SCREEN_OFF)
                         addAction(Intent.ACTION_SCREEN_ON)
                         addAction(AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM)
+                        // 独立监听 Wi-Fi 状态，避免开机早期 AdbDebuggingManager 未注册接收器时漏掉 Wi-Fi 就绪/漫游
+                        addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
                     }
                     val rcv = createLifecycleReceiver()
                     registerReceiverCompat(
@@ -725,6 +740,11 @@ class AdbxXposedModule : XposedModule() {
                         liveTlsPort = livePort,
                     )
                 }
+                // 初始化 Wi-Fi 快照并做一次开机/热重载状态分裂自检，兜底错过首条 Wi-Fi 广播的场景
+                sHandler?.postDelayed(
+                    { probeInitialWifiStateAndRecover(appCtx) },
+                    INITIAL_WIFI_PROBE_DELAY_MS,
+                )
             } else {
                 // 任一 Receiver 未成功注册时绝不置 sReceiversRegistered=true，稍后继续补齐
                 sHandler?.postDelayed({ bindSystemContextWithRetry(attempt = 0) }, INIT_RETRY_DELAY_MS)
@@ -760,7 +780,12 @@ class AdbxXposedModule : XposedModule() {
                 AdbxContract.ACTION_INTERNAL_SET_WIRELESS -> {
                     val target = intent.getBooleanExtra(AdbxContract.EXTRA_ENABLED, false)
                     val source = intent.getStringExtra(AdbxContract.EXTRA_SOURCE).orEmpty().ifBlank { "adb_tool_ui" }
-                    if (!target) cancelScreenOffTimer(context, logIfCanceled = false)
+                    if (!target) {
+                        cancelPendingWifiBounce(canceledByUser = true)
+                        cancelScreenOffTimer(context, logIfCanceled = false)
+                    } else {
+                        sBounceCanceledByUser = false
+                    }
                     setWirelessAdbWithBypass(context, enabled = target)
                     recordEvent(
                         GuardEvent.ACTION_BROADCAST_EXEC,
@@ -799,6 +824,9 @@ class AdbxXposedModule : XposedModule() {
                 AdbxContract.ACTION_INTERNAL_DELAYED_CLOSE_ALARM -> {
                     handleDelayedCloseAlarm(context)
                 }
+                WifiManager.NETWORK_STATE_CHANGED_ACTION -> {
+                    handleWifiNetworkStateChanged(context, intent)
+                }
             }
         }
     }
@@ -821,17 +849,20 @@ class AdbxXposedModule : XposedModule() {
             when (action) {
                 AdbxContract.ACTION_ENABLE_WIRELESS_ADB -> {
                     applyOptionalDelayOverride(context, intent)
-                    setWirelessAdbWithBypass(context, enabled = true)
-                    recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播开启无线调试")
+                    handleExternalEnableRequest(context, intent, source, labelPrefix = "广播开启无线调试")
                 }
                 AdbxContract.ACTION_DISABLE_WIRELESS_ADB -> {
+                    cancelPendingWifiBounce(canceledByUser = true)
                     cancelScreenOffTimer(context, logIfCanceled = false)
                     setWirelessAdbWithBypass(context, enabled = false)
                     recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播关闭无线调试")
                 }
                 AdbxContract.ACTION_TOGGLE_WIRELESS_ADB -> {
                     val target = !isWirelessAdbEnabled(context)
-                    if (!target) cancelScreenOffTimer(context, logIfCanceled = false)
+                    if (!target) {
+                        cancelPendingWifiBounce(canceledByUser = true)
+                        cancelScreenOffTimer(context, logIfCanceled = false)
+                    }
                     setWirelessAdbWithBypass(context, enabled = target)
                     recordEvent(
                         GuardEvent.ACTION_BROADCAST_EXEC,
@@ -850,14 +881,15 @@ class AdbxXposedModule : XposedModule() {
                         )
                         return
                     }
-                    if (target) applyOptionalDelayOverride(context, intent)
-                    else cancelScreenOffTimer(context, logIfCanceled = false)
-                    setWirelessAdbWithBypass(context, enabled = target)
-                    recordEvent(
-                        GuardEvent.ACTION_BROADCAST_EXEC,
-                        source,
-                        if (target) "广播设置无线调试 = 开启" else "广播设置无线调试 = 关闭",
-                    )
+                    if (target) {
+                        applyOptionalDelayOverride(context, intent)
+                        handleExternalEnableRequest(context, intent, source, labelPrefix = "广播设置无线调试 = 开启")
+                    } else {
+                        cancelPendingWifiBounce(canceledByUser = true)
+                        cancelScreenOffTimer(context, logIfCanceled = false)
+                        setWirelessAdbWithBypass(context, enabled = false)
+                        recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播设置无线调试 = 关闭")
+                    }
                 }
                 AdbxContract.ACTION_SET_KEEP_ALIVE -> {
                     @Suppress("DEPRECATION")
@@ -977,6 +1009,7 @@ class AdbxXposedModule : XposedModule() {
         if (!isWirelessAdbEnabled(ctx)) return
         if (!sCurrentConfig.guardEnabled || sCurrentConfig.closePolicy != ClosePolicy.DELAY_AFTER_SCREEN_OFF) return
 
+        cancelPendingWifiBounce(canceledByUser = true)
         setWirelessAdbWithBypass(ctx, enabled = false)
         recordEvent(
             action = GuardEvent.ACTION_DELAYED_CLOSE,
@@ -1010,7 +1043,11 @@ class AdbxXposedModule : XposedModule() {
         }
     }
 
-    private fun setWirelessAdbWithBypass(ctx: Context, enabled: Boolean) {
+    private fun setWirelessAdbWithBypass(
+        ctx: Context,
+        enabled: Boolean,
+        preserveScreenOffTimer: Boolean = false,
+    ) {
         val wasEnabled = isWirelessAdbEnabled(ctx)
         if (!enabled) {
             cancelTlsPortFollowUp()
@@ -1020,11 +1057,13 @@ class AdbxXposedModule : XposedModule() {
             clearLiveTlsPortIfNeeded(immediate = true)
         }
         sInternalBypass.set(true)
+        if (preserveScreenOffTimer) sPreserveTimerOnBypass.set(true)
         try {
             Settings.Global.putInt(ctx.contentResolver, "adb_wifi_enabled", if (enabled) 1 else 0)
         } catch (t: Throwable) {
             logErr("setWirelessAdbWithBypass($enabled) failed", t)
         } finally {
+            if (preserveScreenOffTimer) sPreserveTimerOnBypass.set(false)
             sInternalBypass.set(false)
         }
         if (enabled && !wasEnabled) {
@@ -1032,8 +1071,387 @@ class AdbxXposedModule : XposedModule() {
         }
     }
 
+    /**
+     * 处理外部「开启无线调试」广播请求：
+     * - 开关原为关闭：直接开启；
+     * - 开关原已开启：交由 [KeepAlivePolicy.shouldBounceOnEnableBroadcast] 判定，
+     *   仅在显式要求 force_refresh=true、检测到状态分裂、或当前无有效 TLS 端口时才执行 0→1 软重开，
+     *   避免正常健康连接被周期性自动化规则无故打断。
+     */
+    private fun handleExternalEnableRequest(
+        ctx: Context,
+        intent: Intent,
+        source: String,
+        labelPrefix: String,
+    ) {
+        @Suppress("DEPRECATION")
+        val forceRefresh = KeepAlivePolicy.parseFlexibleBoolean(
+            intent.extras?.get(AdbxContract.EXTRA_FORCE_REFRESH),
+        ) == true
+        val wasEnabled = isWirelessAdbEnabled(ctx)
+        val dmActive = isAdbDebuggingManagerWifiActive()
+        val livePort = KeepAlivePolicy.normalizeTlsPort(
+            port = queryLiveTlsPortFromAdbService(allowSysPropFallback = false) ?: sStateSnapshot.liveTlsPort,
+            wirelessEnabled = wasEnabled,
+        )
+        val shouldBounce = KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+            wasWirelessEnabled = wasEnabled,
+            forceRefreshExtra = forceRefresh,
+            debuggingManagerActive = dmActive,
+            liveTlsPort = livePort,
+        )
+        if (!shouldBounce) {
+            setWirelessAdbWithBypass(ctx, enabled = true)
+            recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, labelPrefix)
+            return
+        }
+
+        val currSnap = queryCurrentWifiSnapshot(ctx)
+        val prevSsid = sLastWifiSnapshot?.ssid.orEmpty()
+        if (currSnap.connected && currSnap.bssid.isNotBlank()) {
+            if (!ensureBssidSafeForBounce(currSnap, prevSsid, allowFallbackIfUnknown = true)) {
+                recordEvent(
+                    GuardEvent.ACTION_BROADCAST_EXEC,
+                    source,
+                    "$labelPrefix（当前 AP 未在受信任列表，跳过软重开以防弹窗关闭）",
+                )
+                return
+            }
+        }
+        val reasonNote = when {
+            forceRefresh -> "$labelPrefix（已执行强制软重开刷新端口与 mDNS）"
+            dmActive == false -> "$labelPrefix（检测到状态未同步，已软重开恢复）"
+            else -> "$labelPrefix（未检测到有效 TLS 端口，已软重开刷新）"
+        }
+        executeBounceWirelessAdb(
+            ctx = ctx,
+            eventAction = GuardEvent.ACTION_BROADCAST_EXEC,
+            caller = source,
+            detail = reasonNote,
+            preserveScreenOffTimer = false,
+        )
+    }
+
+    /**
+     * 模块首次绑定系统上下文完成后的 Wi-Fi 基线采样与状态分裂自检。
+     *
+     * ① 解决场景：开机速度极快或热重载后，Wi-Fi 往往在注册 sLifecycleReceiver 之前就已完成连接；
+     *    此时补采一次基线快照，并立即检查是否残留 Settings=1 但 AdbDebuggingManager 未激活的分裂状态。
+     */
+    private fun probeInitialWifiStateAndRecover(ctx: Context) {
+        val curr = queryCurrentWifiSnapshot(ctx)
+        if (curr.connected && curr.bssid.isNotBlank()) {
+            sLastWifiSnapshot = curr
+        } else if (sLastWifiSnapshot == null) {
+            sLastWifiSnapshot = curr
+        }
+        val action = KeepAlivePolicy.evaluateWifiRecovery(
+            config = sCurrentConfig,
+            wirelessEnabled = isWirelessAdbEnabled(ctx),
+            debuggingManagerActive = isAdbDebuggingManagerWifiActive(),
+            previous = null,
+            current = curr,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            lastBounceElapsedMs = sLastBounceElapsedMs,
+            cooldownMs = WIFI_BOUNCE_COOLDOWN_MS,
+        )
+        if (action == KeepAlivePolicy.WifiRecoveryAction.RECOVER_SPLIT_STATE) {
+            scheduleWifiRecoveryBounce(ctx, action, curr, previousSsid = curr.ssid)
+        }
+    }
+
+    /**
+     * 独立 Wi-Fi 状态广播处理（运行在 sHandler 专用线程）：
+     * 追踪断连/恢复、IPv4 变更、Mesh/双频 BSSID 漫游以及开机状态分裂，按需安排防抖软重开。
+     */
+    private fun handleWifiNetworkStateChanged(ctx: Context, intent: Intent) {
+        @Suppress("DEPRECATION")
+        val netInfo = intent.getParcelableExtra<NetworkInfo>(WifiManager.EXTRA_NETWORK_INFO)
+        @Suppress("DEPRECATION")
+        val connected = netInfo != null && netInfo.isConnected
+
+        val prev = sLastWifiSnapshot
+        if (!connected) {
+            // 保留断连前已知 SSID/IP，仅将 connected 置 false，供恢复连网后触发 BOUNCE_AFTER_DISCONNECT
+            sLastWifiSnapshot = (prev ?: KeepAlivePolicy.WifiNetworkSnapshot()).copy(connected = false)
+            return
+        }
+
+        val curr = queryCurrentWifiSnapshot(ctx)
+        if (!curr.connected || curr.bssid.isBlank()) return
+
+        // 广播连发时先记下前值再刷新内存基线，避免下一次广播重复触发同一事件
+        val previousSsid = prev?.ssid.orEmpty()
+        sLastWifiSnapshot = curr
+
+        if (sBounceInProgress) return
+
+        val action = KeepAlivePolicy.evaluateWifiRecovery(
+            config = sCurrentConfig,
+            wirelessEnabled = isWirelessAdbEnabled(ctx),
+            debuggingManagerActive = isAdbDebuggingManagerWifiActive(),
+            previous = prev,
+            current = curr,
+            nowElapsedMs = SystemClock.elapsedRealtime(),
+            lastBounceElapsedMs = sLastBounceElapsedMs,
+            cooldownMs = WIFI_BOUNCE_COOLDOWN_MS,
+        )
+        if (action != KeepAlivePolicy.WifiRecoveryAction.NONE) {
+            scheduleWifiRecoveryBounce(ctx, action, curr, previousSsid = previousSsid)
+        }
+    }
+
+    /**
+     * 安排防抖软重开任务（WIFI_RECOVERY_DEBOUNCE_MS = 2s），合并网络切换瞬间的连续广播。
+     *
+     * ① 解决场景：Wi-Fi 漫游或 DHCP 获取 IP 瞬间常在几百毫秒内连续发送多条 STATE_CHANGE 广播；
+     *    直接立即软重开容易撞在网络尚未稳定时，且会触发重复重启 adbd。
+     * ② 保护边界：防抖到期后重新校验无线调试开关、Wi-Fi 在线状态、冷却窗口与 BSSID 信任状态；
+     *    绝不向陌生 SSID 自动授予信任，若无法保证免弹窗则安全放弃软重开。
+     * ③ 兜底补偿：软重开全程保留既有锁屏倒计时，不被网络抖动清空或无限续命；
+     *    若期间用户主动关闭无线调试，立即取消挂起任务绝不复活开关。
+     */
+    private fun scheduleWifiRecoveryBounce(
+        ctx: Context,
+        action: KeepAlivePolicy.WifiRecoveryAction,
+        triggerSnapshot: KeepAlivePolicy.WifiNetworkSnapshot,
+        previousSsid: String,
+    ) {
+        val handler = sHandler ?: return
+        cancelPendingWifiBounce(canceledByUser = false)
+        // 当前已确认处于无线调试开启状态，重置历史用户取消标记，仅拦截本次防抖等待期间新发生的关闭
+        sBounceCanceledByUser = false
+        val runnable = Runnable {
+            sPendingBounceRunnable = null
+            if (sBounceCanceledByUser || sBounceInProgress) return@Runnable
+            if (!isWirelessAdbEnabled(ctx)) return@Runnable
+
+            val now = SystemClock.elapsedRealtime()
+            if (sLastBounceElapsedMs > 0L && (now - sLastBounceElapsedMs) < WIFI_BOUNCE_COOLDOWN_MS) {
+                return@Runnable
+            }
+
+            val liveSnap = queryCurrentWifiSnapshot(ctx)
+            if (!liveSnap.connected || liveSnap.bssid.isBlank()) return@Runnable
+            sLastWifiSnapshot = liveSnap
+
+            // 若是状态分裂自愈，二次确认此时确实仍处于未激活状态
+            if (action == KeepAlivePolicy.WifiRecoveryAction.RECOVER_SPLIT_STATE &&
+                isAdbDebuggingManagerWifiActive() == true
+            ) {
+                return@Runnable
+            }
+
+            val effectivePrevSsid = previousSsid.ifBlank { triggerSnapshot.ssid }
+            val safeToBounce = ensureBssidSafeForBounce(
+                currSnap = liveSnap,
+                previousSsid = effectivePrevSsid,
+                allowFallbackIfUnknown = action == KeepAlivePolicy.WifiRecoveryAction.RECOVER_SPLIT_STATE,
+            )
+            if (!safeToBounce) {
+                recordEvent(
+                    action = GuardEvent.ACTION_AUTO_REFRESH,
+                    caller = "system_server",
+                    detail = "Wi-Fi 切至未受信任 AP (${liveSnap.bssid})，跳过自动软重开以防弹窗关闭",
+                )
+                return@Runnable
+            }
+
+            val detail = when (action) {
+                KeepAlivePolicy.WifiRecoveryAction.RECOVER_SPLIT_STATE ->
+                    "检测到无线调试状态未同步（${liveSnap.bssid}），已自动重开恢复"
+                KeepAlivePolicy.WifiRecoveryAction.BOUNCE_AFTER_DISCONNECT ->
+                    "Wi-Fi 断连恢复（${liveSnap.bssid}），已软重开刷新 TLS 端口与 mDNS"
+                KeepAlivePolicy.WifiRecoveryAction.BOUNCE_ON_IP_CHANGE ->
+                    "局域网 IP 变更为 ${liveSnap.lanIp}，已软重开刷新 TLS 端口与 mDNS"
+                KeepAlivePolicy.WifiRecoveryAction.BOUNCE_ON_BSSID_ROAM ->
+                    "Wi-Fi 漫游至 ${liveSnap.bssid}，已软重开刷新 TLS 端口与 mDNS"
+                KeepAlivePolicy.WifiRecoveryAction.NONE -> return@Runnable
+            }
+            executeBounceWirelessAdb(
+                ctx = ctx,
+                eventAction = GuardEvent.ACTION_AUTO_REFRESH,
+                caller = "system_server",
+                detail = detail,
+                preserveScreenOffTimer = true,
+            )
+        }
+        sPendingBounceRunnable = runnable
+        handler.postDelayed(runnable, WIFI_RECOVERY_DEBOUNCE_MS)
+    }
+
+    /**
+     * 执行两段式软重开（0 → 等待 350ms → 1），迫使 adbd 更换 TLS 监听端口并重新发布 mDNS 公告。
+     */
+    private fun executeBounceWirelessAdb(
+        ctx: Context,
+        eventAction: String,
+        caller: String,
+        detail: String,
+        preserveScreenOffTimer: Boolean,
+    ) {
+        val handler = sHandler ?: return
+        cancelPendingWifiBounce(canceledByUser = false)
+        sLastBounceElapsedMs = SystemClock.elapsedRealtime()
+        sBounceInProgress = true
+        sBounceCanceledByUser = false
+
+        setWirelessAdbWithBypass(ctx, enabled = false, preserveScreenOffTimer = preserveScreenOffTimer)
+
+        val reenable = Runnable {
+            sPendingBounceReenableRunnable = null
+            val aborted = sBounceCanceledByUser
+            sBounceInProgress = false
+            if (aborted) return@Runnable
+            setWirelessAdbWithBypass(ctx, enabled = true, preserveScreenOffTimer = preserveScreenOffTimer)
+            recordEvent(
+                action = eventAction,
+                caller = caller,
+                detail = detail,
+            )
+        }
+        sPendingBounceReenableRunnable = reenable
+        handler.postDelayed(reenable, BOUNCE_OFF_ON_DELAY_MS)
+    }
+
+    private fun cancelPendingWifiBounce(canceledByUser: Boolean) {
+        if (canceledByUser) {
+            sBounceCanceledByUser = true
+            sBounceInProgress = false
+        }
+        val pending = sPendingBounceRunnable
+        sPendingBounceRunnable = null
+        if (pending != null) sHandler?.removeCallbacks(pending)
+
+        val reenable = sPendingBounceReenableRunnable
+        sPendingBounceReenableRunnable = null
+        if (reenable != null) sHandler?.removeCallbacks(reenable)
+    }
+
+    /**
+     * 确保当前 AP BSSID 在软重开（0→1）时不会触发 AOSP verifyWifiNetwork 授权弹窗而导致开关被置 0。
+     *
+     * ① 解决场景：Mesh / 双频路由器同一 SSID 下不同 AP 的 BSSID 不同，系统 AdbKeyStore 可能只记了主节点；
+     * ② 安全边界：严格通过 [KeepAlivePolicy.shouldTrustBssidForBounce] 校验，仅对已信任 AP 或同 SSID 漫游
+     *    节点放行/同步写入信任列表，绝不向陌生 SSID 授信。
+     */
+    private fun ensureBssidSafeForBounce(
+        currSnap: KeepAlivePolicy.WifiNetworkSnapshot,
+        previousSsid: String,
+        allowFallbackIfUnknown: Boolean,
+    ): Boolean {
+        val trusted = isBssidTrustedInAdbKeyStore(currSnap.bssid)
+        if (trusted == true) return true
+        if (trusted == null) return allowFallbackIfUnknown
+
+        val mayAutoTrust = KeepAlivePolicy.shouldTrustBssidForBounce(
+            isAlreadyTrusted = false,
+            allowBssidRoam = sCurrentConfig.allowBssidRoam,
+            previousSsid = previousSsid,
+            currentSsid = currSnap.ssid,
+        )
+        if (!mayAutoTrust) return false
+        return tryAddTrustedBssid(currSnap.bssid)
+    }
+
+    private fun queryCurrentWifiSnapshot(ctx: Context): KeepAlivePolicy.WifiNetworkSnapshot {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        var wifiConnected = false
+        var lanIp = ""
+        var capWifiInfo: WifiInfo? = null
+
+        if (cm != null) {
+            val networks = runCatching {
+                val active = cm.activeNetwork
+                val all = cm.allNetworks.toList()
+                if (active != null) listOf(active) + all.filter { it != active } else all
+            }.getOrDefault(emptyList())
+            for (net in networks) {
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                wifiConnected = true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && capWifiInfo == null) {
+                    capWifiInfo = caps.transportInfo as? WifiInfo
+                }
+                val lp = runCatching { cm.getLinkProperties(net) }.getOrNull()
+                val ipv4 = lp?.linkAddresses
+                    ?.mapNotNull { it.address as? Inet4Address }
+                    ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                    ?.hostAddress
+                if (!ipv4.isNullOrBlank()) {
+                    lanIp = ipv4
+                    break
+                }
+            }
+        }
+
+        val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        @Suppress("DEPRECATION")
+        val legacyWifiInfo = runCatching { wm?.connectionInfo }.getOrNull()
+        val info = legacyWifiInfo?.takeIf { it.networkId != -1 } ?: capWifiInfo
+
+        val rawBssid = info?.bssid?.trim().orEmpty()
+        val validBssid = if (rawBssid.isBlank() || rawBssid == "02:00:00:00:00:00" || rawBssid == "00:00:00:00:00:00") {
+            ""
+        } else {
+            rawBssid
+        }
+        val ssid = cleanWifiSsid(info?.ssid)
+        val isConnected = wifiConnected || (legacyWifiInfo != null && legacyWifiInfo.networkId != -1 && validBssid.isNotEmpty())
+        return KeepAlivePolicy.WifiNetworkSnapshot(
+            connected = isConnected,
+            bssid = validBssid,
+            ssid = ssid,
+            lanIp = lanIp,
+        )
+    }
+
+    private fun cleanWifiSsid(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val s = raw.trim().removeSurrounding("\"").trim()
+        if (s.isBlank() || s == "<unknown ssid>" || s == "0x" || s.equals("null", ignoreCase = true)) {
+            return ""
+        }
+        return s
+    }
+
+    /**
+     * 读取 AdbDebuggingManager.mAdbWifiEnabled 真实内部状态，用于识别 Settings=1 但管理器未初始化的分裂态。
+     */
+    private fun isAdbDebuggingManagerWifiActive(): Boolean? = runCatching {
+        val svc = sAdbServiceInstance ?: return null
+        val dm = getFieldValue(svc, "mDebuggingManager") ?: return null
+        getFieldValue(dm, "mAdbWifiEnabled") as? Boolean
+    }.getOrNull()
+
+    private fun resolveAdbKeyStore(): Any? = runCatching {
+        val svc = sAdbServiceInstance ?: return null
+        val dm = getFieldValue(svc, "mDebuggingManager") ?: return null
+        val handler = getFieldValue(dm, "mHandler") ?: return null
+        var ks = getFieldValue(handler, "mAdbKeyStore")
+        if (ks == null) {
+            findDeclaredMethod(handler.javaClass, "initKeyStore")?.invoke(handler)
+            ks = getFieldValue(handler, "mAdbKeyStore")
+        }
+        ks
+    }.getOrNull()
+
+    private fun isBssidTrustedInAdbKeyStore(bssid: String): Boolean? = runCatching {
+        val ks = resolveAdbKeyStore() ?: return null
+        val method = findDeclaredMethod(ks.javaClass, "isTrustedNetwork", String::class.java) ?: return null
+        method.invoke(ks, bssid) as? Boolean
+    }.getOrNull()
+
+    private fun tryAddTrustedBssid(bssid: String): Boolean = runCatching {
+        val ks = resolveAdbKeyStore() ?: return false
+        val method = findDeclaredMethod(ks.javaClass, "addTrustedNetwork", String::class.java) ?: return false
+        method.invoke(ks, bssid)
+        true
+    }.getOrDefault(false)
+
     private fun stopActiveResourcesForHotReload() {
         cancelTlsPortFollowUp()
+        cancelPendingWifiBounce(canceledByUser = false)
         val handler = sHandler
         sHandler = null
         runCatching { handler?.removeCallbacksAndMessages(null) }
@@ -1077,6 +1495,10 @@ class AdbxXposedModule : XposedModule() {
         sSettingsClassLoader = null
         sAdbServiceInstance = null
         sScreenOffDeadlineElapsedMs = null
+        sLastWifiSnapshot = null
+        sLastBounceElapsedMs = 0L
+        sBounceInProgress = false
+        sBounceCanceledByUser = false
         sEventBuffer.clear()
     }
 
@@ -1442,6 +1864,10 @@ class AdbxXposedModule : XposedModule() {
         private const val HOT_RELOAD_JOIN_TIMEOUT_MS = 500L
         private const val STATE_PUBLISH_COALESCE_MS = 30L
         private const val EVENT_PERSIST_COALESCE_MS = 80L
+        private const val INITIAL_WIFI_PROBE_DELAY_MS = 1_500L
+        private const val WIFI_RECOVERY_DEBOUNCE_MS = 2_000L
+        private const val WIFI_BOUNCE_COOLDOWN_MS = 15_000L
+        private const val BOUNCE_OFF_ON_DELAY_MS = 350L
         private const val ADB_TRANSPORT_WIFI: Byte = 1
         private val PORT_FOLLOWUP_DELAYS_MS = longArrayOf(300L, 500L, 900L, 1_500L)
 
@@ -1486,6 +1912,12 @@ class AdbxXposedModule : XposedModule() {
         @Volatile private var sHandlerThread: HandlerThread? = null
         @Volatile private var sHandler: Handler? = null
         @Volatile private var sPortFollowUpRunnable: Runnable? = null
+        @Volatile private var sPendingBounceRunnable: Runnable? = null
+        @Volatile private var sPendingBounceReenableRunnable: Runnable? = null
+        @Volatile private var sLastWifiSnapshot: KeepAlivePolicy.WifiNetworkSnapshot? = null
+        @Volatile private var sLastBounceElapsedMs: Long = 0L
+        @Volatile private var sBounceInProgress: Boolean = false
+        @Volatile private var sBounceCanceledByUser: Boolean = false
         @Volatile private var sConfigObserver: ContentObserver? = null
         @Volatile private var sInternalReceiver: BroadcastReceiver? = null
         @Volatile private var sLifecycleReceiver: BroadcastReceiver? = null
@@ -1525,6 +1957,10 @@ class AdbxXposedModule : XposedModule() {
         private val sEventBuffer = CopyOnWriteArrayList<GuardEvent>()
 
         private val sInternalBypass = object : ThreadLocal<Boolean>() {
+            override fun initialValue(): Boolean = false
+        }
+
+        private val sPreserveTimerOnBypass = object : ThreadLocal<Boolean>() {
             override fun initialValue(): Boolean = false
         }
 

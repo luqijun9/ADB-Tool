@@ -31,6 +31,8 @@ data class AdbxConfig(
     val screenOffDelayMinutes: Int = 60,
     /** 同 Wi-Fi 下 2.4G/5G/Mesh BSSID 漫游时同步更新 BSSID，避免系统断连无线调试 */
     val allowBssidRoam: Boolean = true,
+    /** Wi-Fi 断连恢复、IP 变更或 BSSID 漫游后短暂重开 TLS 以刷新 mDNS，避免电脑端断连后无法自动重连 */
+    val autoRefreshOnNetworkChange: Boolean = true,
     /** 屏幕点亮时允许用户通过系统设置/快捷开关/Shell 手动关闭无线调试 */
     val allowManualCloseWhenScreenOn: Boolean = true,
     /** 是否允许 MacroDroid / Tasker 等外部应用通过广播控制无线调试 */
@@ -56,6 +58,7 @@ data class AdbxConfig(
             "policy=${n.closePolicy.code}",
             "delay=${n.screenOffDelayMinutes}",
             "roam=${if (n.allowBssidRoam) 1 else 0}",
+            "autoRefresh=${if (n.autoRefreshOnNetworkChange) 1 else 0}",
             "manualOn=${if (n.allowManualCloseWhenScreenOn) 1 else 0}",
             "bcast=${if (n.broadcastControlEnabled) 1 else 0}",
             "token=${Codec.escape(n.broadcastToken)}",
@@ -80,6 +83,7 @@ data class AdbxConfig(
                 closePolicy = ClosePolicy.fromCode(map["policy"]),
                 screenOffDelayMinutes = map["delay"]?.toIntOrNull() ?: 60,
                 allowBssidRoam = map["roam"] != "0",
+                autoRefreshOnNetworkChange = map["autoRefresh"] != "0",
                 allowManualCloseWhenScreenOn = map["manualOn"] != "0",
                 broadcastControlEnabled = map["bcast"] != "0",
                 broadcastToken = Codec.unescape(map["token"].orEmpty()),

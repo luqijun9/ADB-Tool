@@ -94,6 +94,7 @@ data class GuardEvent(
 
         const val ACTION_BLOCKED = "BLOCKED"
         const val ACTION_ROAM_KEPT = "ROAM_KEPT"
+        const val ACTION_AUTO_REFRESH = "AUTO_REFRESH"
         const val ACTION_ALLOWED = "ALLOWED"
         const val ACTION_DELAYED_CLOSE = "DELAYED_CLOSE"
         const val ACTION_TIMER_ARMED = "TIMER_ARMED"

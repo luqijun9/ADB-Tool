@@ -45,6 +45,7 @@ object AdbxContract {
 
     // ---------------- 广播 Extra 键名 ----------------
     const val EXTRA_ENABLED = "enabled"
+    const val EXTRA_FORCE_REFRESH = "force_refresh"
     const val EXTRA_DELAY_MINUTES = "delay_minutes"
     const val EXTRA_PORT = "port"
     const val EXTRA_MODE = "mode"

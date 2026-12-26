@@ -219,4 +219,226 @@ class KeepAlivePolicyTest {
         assertEquals(0, KeepAlivePolicy.normalizeTlsPort(null, wirelessEnabled = true))
         assertEquals(45643, KeepAlivePolicy.normalizeTlsPort(45643, wirelessEnabled = true))
     }
+
+    @Test
+    fun wifiRecoveryDetectsSplitStateEvenWhenAutoRefreshDisabled() {
+        val cfg = AdbxConfig(guardEnabled = true, autoRefreshOnNetworkChange = false)
+        val curr = KeepAlivePolicy.WifiNetworkSnapshot(
+            connected = true,
+            bssid = "10:9f:4f:2f:34:0f",
+            ssid = "YANG",
+            lanIp = "192.168.2.104",
+        )
+        // 开机早期拦截导致 Settings=1 但 AdbDebuggingManager.mAdbWifiEnabled=false：必须自愈
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.RECOVER_SPLIT_STATE,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg,
+                wirelessEnabled = true,
+                debuggingManagerActive = false,
+                previous = null,
+                current = curr,
+                nowElapsedMs = 30_000L,
+                lastBounceElapsedMs = 0L,
+                cooldownMs = 15_000L,
+            ),
+        )
+        // 冷却期内禁止重复触发，防止死循环
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.NONE,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg,
+                wirelessEnabled = true,
+                debuggingManagerActive = false,
+                previous = null,
+                current = curr,
+                nowElapsedMs = 35_000L,
+                lastBounceElapsedMs = 30_000L,
+                cooldownMs = 15_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun wifiRecoveryHandlesDisconnectIpChangeAndBssidRoam() {
+        val cfg = AdbxConfig(guardEnabled = true, autoRefreshOnNetworkChange = true)
+        val base = KeepAlivePolicy.WifiNetworkSnapshot(
+            connected = true,
+            bssid = "10:9f:4f:2f:34:0f",
+            ssid = "YANG",
+            lanIp = "192.168.2.104",
+        )
+
+        // 1. 断连恢复
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.BOUNCE_AFTER_DISCONNECT,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg,
+                wirelessEnabled = true,
+                debuggingManagerActive = true,
+                previous = base.copy(connected = false),
+                current = base,
+                nowElapsedMs = 50_000L,
+                lastBounceElapsedMs = 0L,
+                cooldownMs = 15_000L,
+            ),
+        )
+
+        // 2. 局域网 IP 变化
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.BOUNCE_ON_IP_CHANGE,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg,
+                wirelessEnabled = true,
+                debuggingManagerActive = true,
+                previous = base,
+                current = base.copy(lanIp = "192.168.2.108"),
+                nowElapsedMs = 50_000L,
+                lastBounceElapsedMs = 0L,
+                cooldownMs = 15_000L,
+            ),
+        )
+
+        // 3. Mesh/双频 BSSID 漫游（与 22:22:03 真实断连场景完全一致）
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.BOUNCE_ON_BSSID_ROAM,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg,
+                wirelessEnabled = true,
+                debuggingManagerActive = true,
+                previous = base,
+                current = base.copy(bssid = "00:dd:b6:e9:fe:80"),
+                nowElapsedMs = 50_000L,
+                lastBounceElapsedMs = 0L,
+                cooldownMs = 15_000L,
+            ),
+        )
+
+        // 4. BSSID 仅大小写不同、IP 未变：不误触发
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.NONE,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg,
+                wirelessEnabled = true,
+                debuggingManagerActive = true,
+                previous = base,
+                current = base.copy(bssid = "10:9F:4F:2F:34:0F"),
+                nowElapsedMs = 50_000L,
+                lastBounceElapsedMs = 0L,
+                cooldownMs = 15_000L,
+            ),
+        )
+
+        // 5. 关闭 autoRefreshOnNetworkChange 开关时不触发网络变动软重开
+        assertEquals(
+            KeepAlivePolicy.WifiRecoveryAction.NONE,
+            KeepAlivePolicy.evaluateWifiRecovery(
+                config = cfg.copy(autoRefreshOnNetworkChange = false),
+                wirelessEnabled = true,
+                debuggingManagerActive = true,
+                previous = base,
+                current = base.copy(bssid = "00:dd:b6:e9:fe:80"),
+                nowElapsedMs = 50_000L,
+                lastBounceElapsedMs = 0L,
+                cooldownMs = 15_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun trustBssidForBounceEnforcesSameSsidSecurityBoundary() {
+        // 已在系统信任列表的 BSSID 始终允许
+        assertTrue(
+            KeepAlivePolicy.shouldTrustBssidForBounce(
+                isAlreadyTrusted = true,
+                allowBssidRoam = false,
+                previousSsid = "HomeA",
+                currentSsid = "OfficeB",
+            ),
+        )
+        // 未信任但允许漫游且同 SSID（Mesh/双频 AP）：允许同步信任
+        assertTrue(
+            KeepAlivePolicy.shouldTrustBssidForBounce(
+                isAlreadyTrusted = false,
+                allowBssidRoam = true,
+                previousSsid = "YANG",
+                currentSsid = "YANG",
+            ),
+        )
+        // 跨到不同 SSID 且未受信任：严格拒绝，绝不自动信任陌生 Wi-Fi
+        assertFalse(
+            KeepAlivePolicy.shouldTrustBssidForBounce(
+                isAlreadyTrusted = false,
+                allowBssidRoam = true,
+                previousSsid = "YANG",
+                currentSsid = "CafeFreeWiFi",
+            ),
+        )
+        // 关闭漫游保持或 SSID 缺失时拒绝自动加信任
+        assertFalse(
+            KeepAlivePolicy.shouldTrustBssidForBounce(
+                isAlreadyTrusted = false,
+                allowBssidRoam = false,
+                previousSsid = "YANG",
+                currentSsid = "YANG",
+            ),
+        )
+        assertFalse(
+            KeepAlivePolicy.shouldTrustBssidForBounce(
+                isAlreadyTrusted = false,
+                allowBssidRoam = true,
+                previousSsid = "",
+                currentSsid = "YANG",
+            ),
+        )
+    }
+
+    @Test
+    fun enableBroadcastBouncesOnlyWhenForcedOrUnhealthy() {
+        // 原来关闭状态：只需普通开启，不走软重开
+        assertFalse(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = false,
+                forceRefreshExtra = true,
+                debuggingManagerActive = false,
+                liveTlsPort = 0,
+            ),
+        )
+        // 已开启且健康且未要求 force_refresh：保持幂等不打断当前连接
+        assertFalse(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = true,
+                forceRefreshExtra = false,
+                debuggingManagerActive = true,
+                liveTlsPort = 33583,
+            ),
+        )
+        // 显式 force_refresh=true：执行软重开
+        assertTrue(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = true,
+                forceRefreshExtra = true,
+                debuggingManagerActive = true,
+                liveTlsPort = 33583,
+            ),
+        )
+        // 状态分裂（debuggingManagerActive=false）：自动软重开自愈
+        assertTrue(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = true,
+                forceRefreshExtra = false,
+                debuggingManagerActive = false,
+                liveTlsPort = 33583,
+            ),
+        )
+        // 端口缺失（liveTlsPort=0）：自动软重开刷新
+        assertTrue(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = true,
+                forceRefreshExtra = false,
+                debuggingManagerActive = true,
+                liveTlsPort = 0,
+            ),
+        )
+    }
 }

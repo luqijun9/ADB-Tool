@@ -20,6 +20,7 @@ class AdbxCodecAndInspectorTest {
             closePolicy = ClosePolicy.NEVER_AUTO_CLOSE,
             screenOffDelayMinutes = 9999, // clamped to 1440
             allowBssidRoam = false,
+            autoRefreshOnNetworkChange = false,
             allowManualCloseWhenScreenOn = false,
             broadcastControlEnabled = true,
             broadcastToken = "my|token\\test\n",
@@ -32,10 +33,14 @@ class AdbxCodecAndInspectorTest {
         assertEquals(AdbxConfig.MAX_DELAY_MINUTES, decoded.screenOffDelayMinutes)
         assertEquals(ClosePolicy.NEVER_AUTO_CLOSE, decoded.closePolicy)
         assertFalse(decoded.allowBssidRoam)
+        assertFalse(decoded.autoRefreshOnNetworkChange)
         assertFalse(decoded.allowManualCloseWhenScreenOn)
         assertEquals("my|token\\test", decoded.broadcastToken)
         assertEquals(5555, decoded.fixedTcpPort)
         assertTrue(decoded.autoCopyAddress)
+
+        // 旧版配置缺失 autoRefresh 字段时向后兼容，默认为 true
+        assertTrue(AdbxConfig.decode(null).autoRefreshOnNetworkChange)
     }
 
     @Test

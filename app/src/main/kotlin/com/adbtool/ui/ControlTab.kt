@@ -214,6 +214,17 @@ fun ControlTab(
                                 },
                             )
                         }
+                        item(key = "auto_refresh_network") {
+                            SwitchPreference(
+                                title = "网络变动后自动重连刷新",
+                                summary = "Wi-Fi 断连恢复、IP 变更或 BSSID 漫游后短暂重开 TLS 以刷新 mDNS，避免电脑端断连后无法自动重连",
+                                checked = config.autoRefreshOnNetworkChange,
+                                enabled = hookAlive && config.guardEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateConfig { it.copy(autoRefreshOnNetworkChange = checked) }
+                                },
+                            )
+                        }
                         item(key = "manual_close") {
                             SwitchPreference(
                                 title = "亮屏时允许手动关闭",
