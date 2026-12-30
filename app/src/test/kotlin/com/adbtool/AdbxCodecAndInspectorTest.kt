@@ -9,6 +9,7 @@ import com.adbtool.core.AdbxConfig
 import com.adbtool.core.ClosePolicy
 import com.adbtool.core.GuardEvent
 import com.adbtool.core.HookStateSnapshot
+import com.adbtool.core.PairedAdbDevice
 import com.adbtool.data.AdbInspector
 
 class AdbxCodecAndInspectorTest {
@@ -84,6 +85,32 @@ class AdbxCodecAndInspectorTest {
         assertEquals(GuardEvent.MAX_EVENTS, decoded.size)
         assertEquals("pkg|11", decoded.first().caller)
         assertEquals("line1\nline2\\50", decoded.last().detail)
+    }
+
+    @Test
+    fun pairedDeviceListRoundTripSortsConnectedFirstAndDeduplicates() {
+        val raw = listOf(
+            PairedAdbDevice(name = "shizuku", fingerprint = "aa:bb:01", connected = false),
+            PairedAdbDevice(name = "LP@DESKTOP-HG267JU", fingerprint = "cc:dd:02", connected = true),
+            PairedAdbDevice(name = "Wacom|CVE\nTest", fingerprint = "ee:ff:03", connected = false),
+            // 重复指纹应自动去重（保留排在前面的连接态条目）
+            PairedAdbDevice(name = "LP@DESKTOP-HG267JU", fingerprint = "cc:dd:02", connected = false),
+        )
+        val encoded = PairedAdbDevice.encodeList(raw)
+        assertTrue(encoded.isNotBlank())
+        val decoded = PairedAdbDevice.decodeList(encoded)
+        assertEquals(3, decoded.size)
+        assertEquals("LP@DESKTOP-HG267JU", decoded[0].name)
+        assertTrue(decoded[0].connected)
+        assertEquals("cc:dd:02", decoded[0].fingerprint)
+        assertEquals("shizuku", decoded[1].name)
+        assertFalse(decoded[1].connected)
+        assertEquals("Wacom|CVE\nTest", decoded[2].name)
+
+        // 空列表编码为空字符串，便于清空 Settings.Global 快照
+        assertEquals("", PairedAdbDevice.encodeList(emptyList()))
+        assertTrue(PairedAdbDevice.decodeList("").isEmpty())
+        assertTrue(PairedAdbDevice.decodeList(null).isEmpty())
     }
 
     @Test

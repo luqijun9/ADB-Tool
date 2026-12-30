@@ -49,6 +49,7 @@ import io.github.suqi8.coui.kmp.theme.COUITheme
 import io.github.suqi8.coui.kmp.utils.rememberCOUIFlingBehavior
 import com.adbtool.core.AdbxConfig
 import com.adbtool.core.ClosePolicy
+import com.adbtool.core.PairedAdbDevice
 import com.adbtool.data.LiveAdbState
 
 private val POLICY_OPTIONS = listOf(
@@ -72,11 +73,14 @@ fun ControlTab(
     onToggleFixedTcp: (Boolean) -> Unit,
     onPingHook: () -> Unit,
     onRecheckRoot: () -> Unit,
+    onOpenSystemWirelessSettings: () -> Unit,
+    onUnpairDevice: (PairedAdbDevice) -> Unit,
     onCopy: (label: String, text: String, feedback: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showCustomDelayDialog by remember { mutableStateOf(false) }
     var showPortDialog by remember { mutableStateOf(false) }
+    var selectedPairedDevice by remember { mutableStateOf<PairedAdbDevice?>(null) }
     val listState = rememberLazyListState()
     val colors = COUITheme.colorScheme
     val textStyles = COUITheme.textStyles
@@ -138,8 +142,75 @@ fun ControlTab(
                     liveState = liveState,
                     busy = busy,
                     onToggleWirelessAdb = onToggleWirelessAdb,
+                    onOpenSystemWirelessSettings = onOpenSystemWirelessSettings,
                     onCopy = onCopy,
                 )
+            }
+
+            // 2. 已配对的无线调试设备（由 system_server 实时同步，绕开系统设置页偶发不显示的问题）
+            item(key = "paired_devices") {
+                val pairedDevices = liveState.pairedDevices
+                PreferenceCategory(
+                    title = when {
+                        !hookAlive -> "已配对的设备（需先激活模块）"
+                        pairedDevices.isNotEmpty() -> "已配对的设备（${pairedDevices.size}）"
+                        else -> "已配对的设备"
+                    },
+                )
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 16.dp),
+                ) {
+                    CardListGroup {
+                        when {
+                            !hookAlive -> {
+                                item(key = "paired_inactive") {
+                                    BasicComponent(
+                                        title = "暂无法读取设备列表",
+                                        summary = "模块激活后可实时查看已配对设备、连接状态并取消配对",
+                                        enabled = false,
+                                    )
+                                }
+                            }
+                            pairedDevices.isEmpty() -> {
+                                item(key = "paired_empty") {
+                                    BasicComponent(
+                                        title = "暂无已配对设备",
+                                        summary = "点此打开系统无线调试，使用配对码添加电脑",
+                                        onClick = onOpenSystemWirelessSettings,
+                                    )
+                                }
+                            }
+                            else -> {
+                                pairedDevices.forEach { device ->
+                                    item(key = "paired_${device.fingerprint.ifBlank { device.name }}") {
+                                        BasicComponent(
+                                            title = device.name,
+                                            summary = if (device.fingerprint.isNotBlank()) {
+                                                "指纹 ${device.fingerprint}"
+                                            } else {
+                                                "已授权设备"
+                                            },
+                                            endActions = {
+                                                val dotColor = if (device.connected) colors.success else colors.labelTertiary
+                                                StatusDot(color = dotColor)
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    text = if (device.connected) "已连接" else "已配对",
+                                                    style = textStyles.bodyS,
+                                                    color = if (device.connected) colors.success else colors.labelSecondary,
+                                                )
+                                            },
+                                            onClick = { selectedPairedDevice = device },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // 2. 锁屏防关闭与延迟关闭（未激活时全部置灰，避免虚假可配置）
@@ -421,6 +492,16 @@ fun ControlTab(
                 showPortDialog = false
             },
         )
+
+        PairedDeviceDetailDialog(
+            device = selectedPairedDevice,
+            busy = busy,
+            onDismiss = { selectedPairedDevice = null },
+            onUnpair = { target ->
+                selectedPairedDevice = null
+                onUnpairDevice(target)
+            },
+        )
     }
 }
 
@@ -429,6 +510,7 @@ private fun LiveStatusHeroCard(
     liveState: LiveAdbState,
     busy: Boolean,
     onToggleWirelessAdb: (Boolean) -> Unit,
+    onOpenSystemWirelessSettings: () -> Unit,
     onCopy: (label: String, text: String, feedback: String) -> Unit,
 ) {
     // 顶部状态严格忠实于 Settings.Global.adb_wifi_enabled（无线调试开关），不被残留 tcp prop 误导
@@ -564,7 +646,68 @@ private fun LiveStatusHeroCard(
                 },
             )
         }
+
+        Spacer(Modifier.height(10.dp))
+
+        TextButton(
+            text = "打开系统无线调试",
+            onClick = onOpenSystemWirelessSettings,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
+}
+
+@Composable
+private fun PairedDeviceDetailDialog(
+    device: PairedAdbDevice?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onUnpair: (PairedAdbDevice) -> Unit,
+) {
+    // 保留最近一次展示的设备信息，避免 OverlayDialog 退场动画期间文案瞬闪为空
+    var lastShown by remember { mutableStateOf<PairedAdbDevice?>(null) }
+    if (device != null) {
+        lastShown = device
+    }
+    val display = device ?: lastShown
+    val summary = remember(display) {
+        if (display == null) {
+            ""
+        } else {
+            buildString {
+                append(if (display.connected) "状态：当前已通过无线调试连接" else "状态：已配对（当前未连接）")
+                if (display.fingerprint.isNotBlank()) {
+                    append("\n指纹：${display.fingerprint}")
+                }
+                append("\n取消配对后，该设备需重新输入配对码才能连接。")
+            }
+        }
+    }
+
+    OverlayDialog(
+        show = device != null,
+        title = display?.name.orEmpty(),
+        summary = summary,
+        onDismissRequest = onDismiss,
+        content = {
+            DialogButtonBar(
+                negative = DialogButtonBarAction(
+                    text = "关闭",
+                    onClick = onDismiss,
+                ),
+                positive = DialogButtonBarAction(
+                    text = "取消配对",
+                    enabled = device != null && device.fingerprint.isNotBlank() && !busy,
+                    recommended = false,
+                    onClick = {
+                        if (device != null) {
+                            onUnpair(device)
+                        }
+                    },
+                ),
+            )
+        },
+    )
 }
 
 @Composable

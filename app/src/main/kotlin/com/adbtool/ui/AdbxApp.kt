@@ -60,6 +60,7 @@ import com.adbtool.core.AdbxConfig
 import com.adbtool.core.AdbxContract
 import com.adbtool.data.AdbRepository
 import com.adbtool.data.LiveAdbState
+import com.adbtool.data.OpenWirelessSettingsResult
 
 private val TAB_TITLES = listOf("无线调试", "自动化", "拦截日志")
 
@@ -176,15 +177,25 @@ fun AdbxApp() {
         val handler = Handler(Looper.getMainLooper())
         val eventsUri = Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_EVENTS)
         val configUri = Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_CONFIG)
+        val pairedDevicesUri = Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_PAIRED_DEVICES)
         // ① 解决场景：此前任意 Settings.Global 键变化都会无差别触发 inspectLiveState()（含 su -c ss -tlnp），
         //    单次状态变更写 3 个键会并发 fork 多次 Root 进程。
-        // ② 分流边界：仅日志键变更时只读 recentEvents（零子进程）；仅配置键变更时同步配置；
+        // ② 分流边界：仅日志/已配对设备键变更时轻量直读（零子进程）；仅配置键变更时同步配置；
         //    其余状态键（adb_wifi_enabled / hook_state）经 150ms 防抖合并后刷新。
         val contentObserver = object : ContentObserver(handler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 when (uri) {
                     eventsUri -> {
                         liveState = liveState.copy(recentEvents = AdbRepository.readEvents(context))
+                    }
+                    pairedDevicesUri -> {
+                        liveState = liveState.copy(
+                            pairedDevices = if (liveState.hookAlive) {
+                                AdbRepository.readPairedDevices(context)
+                            } else {
+                                emptyList()
+                            },
+                        )
                     }
                     configUri -> {
                         config = AdbRepository.loadConfig(context)
@@ -204,6 +215,7 @@ fun AdbxApp() {
             Settings.Global.getUriFor("adb_wifi_enabled"),
             Settings.Global.getUriFor(AdbxContract.GLOBAL_KEY_HOOK_STATE),
             eventsUri,
+            pairedDevicesUri,
             configUri,
         )
         uris.forEach { uri ->
@@ -373,6 +385,30 @@ fun AdbxApp() {
                                 refreshAll(withPing = false, forceRootProbe = true)
                                 val granted = AdbRepository.inspectLiveState(context, forceRootProbe = false).hasRoot
                                 showTip(if (granted) "已检测到 Root 权限，固定 TCP 端口已解锁" else "仍未获取到 Root 权限，固定 TCP 相关设置保持禁用")
+                            }
+                        },
+                        onOpenSystemWirelessSettings = {
+                            when (AdbRepository.openSystemWirelessDebugging(context, liveState.hookAlive)) {
+                                OpenWirelessSettingsResult.DIRECT_WIRELESS -> Unit
+                                OpenWirelessSettingsResult.FALLBACK_DEV_OPTIONS ->
+                                    showTip("模块未激活，已打开开发者选项，请手动进入无线调试")
+                                OpenWirelessSettingsResult.FAILED ->
+                                    showTip("无法打开系统无线调试设置")
+                            }
+                        },
+                        onUnpairDevice = { device ->
+                            scope.launch {
+                                busy = true
+                                val ok = AdbRepository.unpairDevice(context, device.fingerprint)
+                                busy = false
+                                showTip(
+                                    if (ok) {
+                                        "已取消配对：${device.name}"
+                                    } else {
+                                        "取消配对未生效，请确认模块已激活"
+                                    },
+                                )
+                                refreshAll(withPing = true)
                             }
                         },
                         onCopy = ::copyText,

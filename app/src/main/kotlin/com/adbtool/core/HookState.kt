@@ -126,3 +126,62 @@ data class GuardEvent(
         }
     }
 }
+
+/**
+ * 系统已配对的无线调试设备条目（由 system_server 从 AdbDebuggingManager 实时同步）。
+ *
+ * 字段对应关系（兼容 Android 11–16+）：
+ * - [name]：公钥备注主机名（如 `LP@DESKTOP-HG267JU`、`shizuku`），空时回退 `"未知设备"`；
+ * - [fingerprint]：系统 `AdbDebuggingManager.getFingerprints(key)` 生成的冒号指纹（即 `PairDevice.guid`），
+ *   也是调用 `AdbDebuggingManager.unpairDevice(fingerprint)` 时的唯一匹配键；
+ * - [connected]：该公钥当前是否处于无线 TLS 已连接状态（`mWifiConnectedKeys` 命中）。
+ */
+data class PairedAdbDevice(
+    val name: String,
+    val fingerprint: String,
+    val connected: Boolean,
+) {
+    fun encodeLine(): String = listOf(
+        Codec.escape(name),
+        Codec.escape(fingerprint),
+        if (connected) "1" else "0",
+    ).joinToString("|")
+
+    companion object {
+        const val MAX_DEVICES = 32
+
+        fun sortForDisplay(devices: List<PairedAdbDevice>): List<PairedAdbDevice> =
+            devices.sortedWith(
+                compareByDescending<PairedAdbDevice> { it.connected }
+                    .thenBy { it.name.lowercase() }
+                    .thenBy { it.fingerprint },
+            )
+
+        fun encodeList(devices: List<PairedAdbDevice>): String {
+            if (devices.isEmpty()) return ""
+            val normalized = sortForDisplay(devices)
+                .distinctBy { it.fingerprint.ifBlank { it.name } }
+                .take(MAX_DEVICES)
+            return Codec.encodeBase64Url(normalized.joinToString("\n") { it.encodeLine() })
+        }
+
+        fun decodeList(raw: String?): List<PairedAdbDevice> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val text = Codec.decodeBase64Url(raw) ?: return emptyList()
+            val parsed = text.lineSequence().mapNotNull { line ->
+                if (line.isBlank()) return@mapNotNull null
+                val parts = line.split("|")
+                if (parts.size < 3) return@mapNotNull null
+                val name = Codec.unescape(parts[0]).trim()
+                val fp = Codec.unescape(parts[1]).trim()
+                if (name.isBlank() && fp.isBlank()) return@mapNotNull null
+                PairedAdbDevice(
+                    name = name.ifBlank { "未知设备" },
+                    fingerprint = fp,
+                    connected = parts[2] == "1",
+                )
+            }.toList()
+            return sortForDisplay(parsed)
+        }
+    }
+}

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -20,6 +21,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.UserHandle
 import android.provider.Settings
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -36,6 +38,7 @@ import com.adbtool.core.ClosePolicy
 import com.adbtool.core.GuardEvent
 import com.adbtool.core.HookStateSnapshot
 import com.adbtool.core.KeepAlivePolicy
+import com.adbtool.core.PairedAdbDevice
 
 /**
  * ADB Tool 系统级模块入口（基于 Modern Xposed API 102，运行在 system_server 内）。
@@ -324,9 +327,11 @@ class AdbxXposedModule : XposedModule() {
                                 if (!enable) {
                                     cancelTlsPortFollowUp()
                                     clearLiveTlsPortIfNeeded()
+                                    sHandler?.postDelayed({ refreshPairedDevicesNow(forceDisconnected = true) }, 250L)
                                 } else if (prevWifiEnabled != true) {
                                     clearLiveTlsPortIfNeeded()
                                     scheduleTlsPortFollowUp(attempt = 0)
+                                    sHandler?.postDelayed({ refreshPairedDevicesNow() }, 400L)
                                 }
                             }
                             ret
@@ -336,7 +341,37 @@ class AdbxXposedModule : XposedModule() {
             }
         }
 
-        // 2. AdbDebuggingManager$AdbDebuggingHandler$1.onReceive(Context, Intent)
+        // 2. AdbDebuggingManager$AdbDebuggingHandler.sendPairedDevicesToUI(Map)
+        // ① 解决场景：ColorOS 15 系统无线调试页的 showDebuggingPreferences() 在首次进入时因列表尚未填充
+        //    而把 mPairedDevicesCategory 设为不可见，且 updatePairedDevicePreferences() 未重新显示，导致
+        //    系统页经常看不到已配对设备；通过 Hook sendPairedDevicesToUI(Map) 将每次配对/连接/断开/取消配对
+        //    后的真实设备列表实时同步至 ADB Tool。
+        // ② 保护边界：仅在原方法成功返回后以异步消息同步快照，绝不阻塞系统 Handler 或影响系统设置广播。
+        val adbHandlerClass = findClassOrNull(
+            "com.android.server.adb.AdbDebuggingManager\$AdbDebuggingHandler",
+            cl,
+        )
+        if (adbHandlerClass != null) {
+            findDeclaredMethod(adbHandlerClass, "sendPairedDevicesToUI", Map::class.java)?.let { method ->
+                runCatching {
+                    hook(method)
+                        .setId(HOOK_ID_PAIRED_DEVICES_UI)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val ret = chain.proceed()
+                            val rawMap = chain.args.getOrNull(0) as? Map<*, *>
+                            if (rawMap != null) {
+                                val devices = extractPairedDevicesFromMap(rawMap)
+                                sHandler?.post { publishPairedDevices(devices) }
+                            }
+                            ret
+                        }
+                    sMountedHookIds.add(HOOK_ID_PAIRED_DEVICES_UI)
+                }.onFailure { logErr("Hook AdbDebuggingHandler.sendPairedDevicesToUI failed", it) }
+            }
+        }
+
+        // 3. AdbDebuggingManager$AdbDebuggingHandler$1.onReceive(Context, Intent)
         val wifiReceiverClass = findClassOrNull(
             "com.android.server.adb.AdbDebuggingManager\$AdbDebuggingHandler\$1",
             cl,
@@ -666,6 +701,8 @@ class AdbxXposedModule : XposedModule() {
                         addAction(AdbxContract.ACTION_INTERNAL_SET_WIRELESS)
                         addAction(AdbxContract.ACTION_INTERNAL_CLEAR_LOGS)
                         addAction(AdbxContract.ACTION_INTERNAL_RELOAD_CONFIG)
+                        addAction(AdbxContract.ACTION_INTERNAL_UNPAIR_DEVICE)
+                        addAction(AdbxContract.ACTION_INTERNAL_OPEN_WIRELESS_SETTINGS)
                     }
                     val rcv = createInternalReceiver()
                     registerReceiverCompat(
@@ -742,7 +779,10 @@ class AdbxXposedModule : XposedModule() {
                 }
                 // 初始化 Wi-Fi 快照并做一次开机/热重载状态分裂自检，兜底错过首条 Wi-Fi 广播的场景
                 sHandler?.postDelayed(
-                    { probeInitialWifiStateAndRecover(appCtx) },
+                    {
+                        probeInitialWifiStateAndRecover(appCtx)
+                        refreshPairedDevicesNow()
+                    },
                     INITIAL_WIFI_PROBE_DELAY_MS,
                 )
             } else {
@@ -766,6 +806,7 @@ class AdbxXposedModule : XposedModule() {
                         0
                     }
                     val normalizedPort = KeepAlivePolicy.normalizeTlsPort(queriedPort, wirelessOn)
+                    refreshPairedDevicesNow(forceDisconnected = !wirelessOn)
                     updateState(immediate = true) {
                         it.copy(lastPingNonce = nonce, liveTlsPort = normalizedPort)
                     }
@@ -800,6 +841,15 @@ class AdbxXposedModule : XposedModule() {
                 AdbxContract.ACTION_INTERNAL_CLEAR_LOGS -> {
                     sEventBuffer.clear()
                     persistEvents(context, immediate = true)
+                }
+                AdbxContract.ACTION_INTERNAL_UNPAIR_DEVICE -> {
+                    val fingerprint = intent.getStringExtra(AdbxContract.EXTRA_FINGERPRINT).orEmpty().trim()
+                    if (fingerprint.isNotEmpty()) {
+                        handleUnpairDevice(context, fingerprint)
+                    }
+                }
+                AdbxContract.ACTION_INTERNAL_OPEN_WIRELESS_SETTINGS -> {
+                    openSystemWirelessDebuggingSettings(context)
                 }
             }
         }
@@ -1449,6 +1499,178 @@ class AdbxXposedModule : XposedModule() {
         true
     }.getOrDefault(false)
 
+    /**
+     * 主动从 AdbDebuggingManager 拉取当前已配对设备快照并写入 Settings.Global。
+     *
+     * ① 解决场景：无线调试关闭时或系统刚启动时不会触发 sendPairedDevicesToUI 广播，且 ColorOS 15
+     *    系统页本身存在首次进入不显示已配对列表的 UI Bug；主动读取 mDebuggingManager.getPairedDevices()
+     *    可保证无论无线调试开或关，ADB Tool 均能零 Root 展示准确列表。
+     * ② 保护边界：若反射尚未就绪返回 null 则跳过写入，绝不拿空列表覆盖已有快照；当无线调试处于关闭态
+     *    时强制将 connected 置 false，防止 adbd 关闭瞬间 mWifiConnectedKeys 尚未清空引发误显“已连接”。
+     */
+    private fun refreshPairedDevicesNow(forceDisconnected: Boolean = false) {
+        val ctx = sSystemContext ?: return
+        if (!sSystemProvidersReady) return
+        val queried = queryPairedDevicesFromAdbService() ?: return
+        val wirelessOn = !forceDisconnected && isWirelessAdbEnabled(ctx)
+        val normalized = if (wirelessOn) {
+            queried
+        } else {
+            queried.map { if (it.connected) it.copy(connected = false) else it }
+        }
+        publishPairedDevices(normalized)
+    }
+
+    private fun queryPairedDevicesFromAdbService(): List<PairedAdbDevice>? = runCatching {
+        val svc = sAdbServiceInstance ?: return null
+        val dm = getFieldValue(svc, "mDebuggingManager") ?: return null
+        val method = findDeclaredMethod(dm.javaClass, "getPairedDevices") ?: return null
+        val map = method.invoke(dm) as? Map<*, *> ?: return null
+        extractPairedDevicesFromMap(map)
+    }.getOrNull()
+
+    /**
+     * 将 AdbDebuggingManager 返回的 `Map<publicKey, PairDevice>` 转换为纯数据列表。
+     * 兼容 Android 14–16+ AIDL 公开字段（name/guid/connected）与 Android 11–13 getter/私有字段。
+     */
+    private fun extractPairedDevicesFromMap(rawMap: Map<*, *>): List<PairedAdbDevice> {
+        val result = ArrayList<PairedAdbDevice>(rawMap.size)
+        for ((keyObj, valObj) in rawMap.entries) {
+            if (valObj == null) continue
+            val name = readPairDeviceString(valObj, "name", "getDeviceName", "mName")
+                .ifBlank { parsePublicKeyComment(keyObj as? String) }
+                .ifBlank { "未知设备" }
+            val fingerprint = readPairDeviceString(valObj, "guid", "getGuid", "mGuid")
+            val connected = readPairDeviceBoolean(valObj, "connected", "isConnected", "mConnected")
+            result.add(
+                PairedAdbDevice(
+                    name = name,
+                    fingerprint = fingerprint,
+                    connected = connected,
+                ),
+            )
+        }
+        return PairedAdbDevice.sortForDisplay(result)
+    }
+
+    private fun readPairDeviceString(
+        target: Any,
+        fieldName: String,
+        getterName: String,
+        legacyFieldName: String,
+    ): String {
+        val direct = (getFieldValue(target, fieldName) as? String)?.trim()
+        if (!direct.isNullOrEmpty()) return direct
+        val fromGetter = runCatching {
+            findDeclaredMethod(target.javaClass, getterName)?.invoke(target) as? String
+        }.getOrNull()?.trim()
+        if (!fromGetter.isNullOrEmpty()) return fromGetter
+        return (getFieldValue(target, legacyFieldName) as? String)?.trim().orEmpty()
+    }
+
+    private fun readPairDeviceBoolean(
+        target: Any,
+        fieldName: String,
+        getterName: String,
+        legacyFieldName: String,
+    ): Boolean {
+        (getFieldValue(target, fieldName) as? Boolean)?.let { return it }
+        val fromGetter = runCatching {
+            findDeclaredMethod(target.javaClass, getterName)?.invoke(target) as? Boolean
+        }.getOrNull()
+        if (fromGetter != null) return fromGetter
+        return (getFieldValue(target, legacyFieldName) as? Boolean) ?: false
+    }
+
+    private fun parsePublicKeyComment(rawKey: String?): String {
+        if (rawKey.isNullOrBlank()) return ""
+        val parts = rawKey.trim().split(Regex("\\s+"))
+        return if (parts.size > 1) parts[1].trim() else ""
+    }
+
+    private fun publishPairedDevices(devices: List<PairedAdbDevice>) {
+        val ctx = sSystemContext ?: return
+        if (!sSystemProvidersReady) return
+        val encoded = PairedAdbDevice.encodeList(devices)
+        if (encoded == sLastPairedDevicesEncoded) return
+        sLastPairedDevicesEncoded = encoded
+        writeGlobalStringSafely(ctx, AdbxContract.GLOBAL_KEY_PAIRED_DEVICES, encoded)
+    }
+
+    private fun handleUnpairDevice(ctx: Context, fingerprint: String) {
+        val invoked = runCatching {
+            val svc = sAdbServiceInstance ?: return@runCatching false
+            val dm = getFieldValue(svc, "mDebuggingManager") ?: return@runCatching false
+            val method = findDeclaredMethod(dm.javaClass, "unpairDevice", String::class.java)
+                ?: return@runCatching false
+            method.invoke(dm, fingerprint)
+            true
+        }.getOrDefault(false)
+        if (invoked) {
+            recordEvent(
+                action = GuardEvent.ACTION_BROADCAST_EXEC,
+                caller = "adb_tool_ui",
+                detail = "取消配对设备（$fingerprint）",
+            )
+            // unpairDevice 为异步 Handler 消息，延迟兜底回读确保即便未命中 UI 广播钩子也能及时同步
+            sHandler?.postDelayed({ refreshPairedDevicesNow() }, 250L)
+        } else {
+            logInfo("unpairDevice($fingerprint) failed: AdbDebuggingManager unavailable")
+        }
+    }
+
+    /**
+     * 在 system_server（UID 1000）内直接拉起系统「无线调试」子页。
+     *
+     * ① 解决场景：Android 11+ / ColorOS 15 的 `com.android.settings/.SubSettings` 为非导出组件，
+     *    第三方普通 App 直接启动会触发 SecurityException，只能跳到「开发者选项」再手动翻找；
+     *    借助 system_server 自身权限可直接定位到 `WirelessDebuggingFragment`，实现零 Root 一键直达。
+     * ② 兜底策略：若部分非标准 ROM 不存在该 Fragment 或启动异常，自动降级跳转「开发者选项」页，
+     *    保证点击永不崩溃、必有响应。
+     */
+    private fun openSystemWirelessDebuggingSettings(ctx: Context) {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val directIntent = Intent().apply {
+                component = ComponentName("com.android.settings", "com.android.settings.SubSettings")
+                putExtra(":settings:show_fragment", "com.android.settings.development.WirelessDebuggingFragment")
+                putExtra(":settings:show_fragment_title", "无线调试")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            if (tryStartActivityAsCurrentUser(ctx, directIntent)) {
+                return
+            }
+            val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            tryStartActivityAsCurrentUser(ctx, fallbackIntent)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    private fun tryStartActivityAsCurrentUser(ctx: Context, intent: Intent): Boolean {
+        val startedAsUser = runCatching {
+            val currentUser = getStaticFieldValue(UserHandle::class.java, "CURRENT") as? UserHandle
+                ?: return@runCatching false
+            val method = findDeclaredMethod(
+                ctx.javaClass,
+                "startActivityAsUser",
+                Intent::class.java,
+                UserHandle::class.java,
+            ) ?: return@runCatching false
+            method.invoke(ctx, intent, currentUser)
+            true
+        }.getOrDefault(false)
+        if (startedAsUser) return true
+        return runCatching {
+            ctx.startActivity(intent)
+            true
+        }.onFailure {
+            logErr("startActivity(${intent.component ?: intent.action}) failed", it)
+        }.getOrDefault(false)
+    }
+
     private fun stopActiveResourcesForHotReload() {
         cancelTlsPortFollowUp()
         cancelPendingWifiBounce(canceledByUser = false)
@@ -1499,6 +1721,7 @@ class AdbxXposedModule : XposedModule() {
         sLastBounceElapsedMs = 0L
         sBounceInProgress = false
         sBounceCanceledByUser = false
+        sLastPairedDevicesEncoded = null
         sEventBuffer.clear()
     }
 
@@ -1874,6 +2097,7 @@ class AdbxXposedModule : XposedModule() {
         const val HOOK_ID_ADB_SYSTEM_READY = "adbtool_adb_system_ready"
         const val HOOK_ID_ADB_PORT_INFO = "adbtool_adb_port_info"
         const val HOOK_ID_ADB_SET_ENABLED = "adbtool_adb_set_enabled"
+        const val HOOK_ID_PAIRED_DEVICES_UI = "adbtool_paired_devices_ui"
         const val HOOK_ID_WIFI_RECEIVER = "adbtool_wifi_receiver"
         const val HOOK_ID_SETTINGS_MUTATE_PREFIX = "adbtool_settings_mutate_"
 
@@ -1918,6 +2142,7 @@ class AdbxXposedModule : XposedModule() {
         @Volatile private var sLastBounceElapsedMs: Long = 0L
         @Volatile private var sBounceInProgress: Boolean = false
         @Volatile private var sBounceCanceledByUser: Boolean = false
+        @Volatile private var sLastPairedDevicesEncoded: String? = null
         @Volatile private var sConfigObserver: ContentObserver? = null
         @Volatile private var sInternalReceiver: BroadcastReceiver? = null
         @Volatile private var sLifecycleReceiver: BroadcastReceiver? = null
@@ -2044,6 +2269,19 @@ class AdbxXposedModule : XposedModule() {
                 }
                 cur = cur.superclass
             }
+        }
+
+        private fun getStaticFieldValue(clazz: Class<*>, fieldName: String): Any? {
+            var cur: Class<*>? = clazz
+            while (cur != null) {
+                runCatching {
+                    val f = cur.getDeclaredField(fieldName)
+                    f.isAccessible = true
+                    return f.get(null)
+                }
+                cur = cur.superclass
+            }
+            return null
         }
     }
 }

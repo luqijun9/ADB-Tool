@@ -24,6 +24,9 @@ object AdbxContract {
     /** system_server Hook 写入的最近拦截/自动化事件环形日志 */
     const val GLOBAL_KEY_EVENTS = "adbx_v2_events"
 
+    /** system_server Hook 实时同步的已配对无线调试设备列表（Base64 URL-safe 编码） */
+    const val GLOBAL_KEY_PAIRED_DEVICES = "adbx_v2_paired_devices"
+
     // ---------------- 对外开放的自动化广播（MacroDroid / Tasker / adb am broadcast） ----------------
     // 常规开关与策略类推荐发给包名 `android`（或留空），直达 system_server，无需 ADB Tool 在后台运行；
     // 固定 TCP 端口类涉及重启 adbd，推荐显式发给包名 `com.adbtool` 由后台 Root 协程执行。
@@ -42,6 +45,8 @@ object AdbxContract {
     const val ACTION_INTERNAL_CLEAR_LOGS = "com.adbtool.internal.CLEAR_LOGS"
     const val ACTION_INTERNAL_RELOAD_CONFIG = "com.adbtool.internal.RELOAD_CONFIG"
     const val ACTION_INTERNAL_DELAYED_CLOSE_ALARM = "com.adbtool.internal.DELAYED_CLOSE_ALARM"
+    const val ACTION_INTERNAL_UNPAIR_DEVICE = "com.adbtool.internal.UNPAIR_DEVICE"
+    const val ACTION_INTERNAL_OPEN_WIRELESS_SETTINGS = "com.adbtool.internal.OPEN_WIRELESS_SETTINGS"
 
     // ---------------- 广播 Extra 键名 ----------------
     const val EXTRA_ENABLED = "enabled"
@@ -53,4 +58,5 @@ object AdbxContract {
     const val EXTRA_NONCE = "nonce"
     const val EXTRA_SOURCE = "source"
     const val EXTRA_CONFIG_B64 = "config_b64"
+    const val EXTRA_FINGERPRINT = "fingerprint"
 }

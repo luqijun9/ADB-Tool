@@ -12,6 +12,18 @@ import com.adbtool.core.AdbxContract
 import com.adbtool.core.BootId
 import com.adbtool.core.GuardEvent
 import com.adbtool.core.HookStateSnapshot
+import com.adbtool.core.PairedAdbDevice
+
+enum class OpenWirelessSettingsResult {
+    /** 已通过 system_server 直达系统「无线调试」页面 */
+    DIRECT_WIRELESS,
+
+    /** Hook 未激活，已降级打开系统「开发者选项」 */
+    FALLBACK_DEV_OPTIONS,
+
+    /** 系统设置跳转失败 */
+    FAILED,
+}
 
 /**
  * UI 与快捷磁贴共用的完整实时状态模型。
@@ -32,6 +44,7 @@ data class LiveAdbState(
     val rawTcpPropPort: Int? = null,
     val lanIp: String = "",
     val wifiSsid: String = "",
+    val pairedDevices: List<PairedAdbDevice> = emptyList(),
     val recentEvents: List<GuardEvent> = emptyList(),
 ) {
     /**
@@ -119,6 +132,13 @@ object AdbRepository {
         return GuardEvent.decodeList(raw).reversed()
     }
 
+    fun readPairedDevices(context: Context): List<PairedAdbDevice> {
+        val raw = runCatching {
+            Settings.Global.getString(context.contentResolver, AdbxContract.GLOBAL_KEY_PAIRED_DEVICES)
+        }.getOrNull()
+        return PairedAdbDevice.decodeList(raw)
+    }
+
     fun isWirelessAdbEnabled(context: Context): Boolean = runCatching {
         Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
     }.getOrDefault(false)
@@ -190,6 +210,7 @@ object AdbRepository {
             rawTcpPropPort = resolved.tcpPropPort,
             lanIp = AdbInspector.getWifiLanIp(context),
             wifiSsid = AdbInspector.getConnectedWifiSsid(context),
+            pairedDevices = if (hookAlive) readPairedDevices(context) else emptyList(),
             recentEvents = readEvents(context),
         )
     }
@@ -269,5 +290,45 @@ object AdbRepository {
             )
         }
         delay(100)
+    }
+
+    suspend fun unpairDevice(context: Context, fingerprint: String): Boolean = withContext(Dispatchers.IO) {
+        val fp = fingerprint.trim()
+        if (fp.isEmpty() || !isHookAliveNow(context)) return@withContext false
+        runCatching {
+            context.sendBroadcast(
+                Intent(AdbxContract.ACTION_INTERNAL_UNPAIR_DEVICE)
+                    .setPackage(AdbxContract.SYSTEM_PACKAGE)
+                    .putExtra(AdbxContract.EXTRA_FINGERPRINT, fp),
+            )
+        }
+        repeat(10) {
+            delay(65)
+            val devices = readPairedDevices(context)
+            if (devices.none { it.fingerprint == fp }) return@withContext true
+        }
+        false
+    }
+
+    fun openSystemWirelessDebugging(context: Context, hookAlive: Boolean): OpenWirelessSettingsResult {
+        if (hookAlive) {
+            val sent = runCatching {
+                context.sendBroadcast(
+                    Intent(AdbxContract.ACTION_INTERNAL_OPEN_WIRELESS_SETTINGS)
+                        .setPackage(AdbxContract.SYSTEM_PACKAGE),
+                )
+                true
+            }.getOrDefault(false)
+            if (sent) return OpenWirelessSettingsResult.DIRECT_WIRELESS
+        }
+        val devOpened = runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        }.getOrDefault(false)
+        if (devOpened) return OpenWirelessSettingsResult.FALLBACK_DEV_OPTIONS
+        return OpenWirelessSettingsResult.FAILED
     }
 }
