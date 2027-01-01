@@ -84,7 +84,7 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "开启无线调试",
                 action = AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
-                extrasHint = "零后台直达 system_server；状态异常自动软重开｜可选 extra：force_refresh(Boolean), delay_minutes(Int), token",
+                extrasHint = "零后台直达；已开但无设备连接或状态异常时自动刷新 mDNS｜可选 force_refresh, delay_minutes, token",
                 shellCommand = BroadcastCommandBuilder.buildShellCommand(
                     AdbxContract.ACTION_ENABLE_WIRELESS_ADB,
                     config,
@@ -114,7 +114,7 @@ fun AutomationTab(
             BroadcastActionDoc(
                 title = "切换无线调试开关",
                 action = AdbxContract.ACTION_TOGGLE_WIRELESS_ADB,
-                extrasHint = "当前开则关，当前关则开｜可选 extra：token",
+                extrasHint = "按实测状态切换，假开启自动软重开恢复｜可选 extra：token",
                 shellCommand = BroadcastCommandBuilder.buildShellCommand(
                     AdbxContract.ACTION_TOGGLE_WIRELESS_ADB,
                     config,

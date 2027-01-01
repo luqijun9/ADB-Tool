@@ -73,6 +73,25 @@ object KeepAlivePolicy {
         BOUNCE_ON_BSSID_ROAM,
     }
 
+    /**
+     * 外部「切换无线调试」广播基于实测状态的执行动作。
+     *
+     * ① 解决场景：仅读取 Settings.Global.adb_wifi_enabled 反相会在两类场景下误操作：
+     *    - 状态分裂/假开启（Settings=1 但 AdbDebuggingManager 未激活或无有效 TLS 端口），
+     *      用户以为未开启并发送切换广播，旧逻辑却反向写 0 彻底关闭；
+     *    - 处于 0→350ms→1 自动软重开瞬态窗口内，Settings 临时为 0，旧逻辑会误判为开启并撞车。
+     * ② 判断边界：优先尊重进行中的软重开窗口（视为原开启态→取消并关闭）；
+     *    其余仅在 Settings=1 且实测异常时升级为软重开恢复，健康开启态正常关闭，关闭态正常开启。
+     */
+    enum class ToggleBroadcastAction {
+        /** 当前处于关闭态：直接开启无线调试 */
+        ENABLE,
+        /** 当前开关位为 1 但底层未真正运行：执行 0→1 软重开恢复而非反向关闭 */
+        RECOVER_BY_BOUNCE,
+        /** 当前确实在运行（或处于 0→1 软重开窗口中）：正常关闭无线调试 */
+        DISABLE,
+    }
+
     data class DisableRequest(
         val callerPackage: String,
         val callingUid: Int,
@@ -302,21 +321,46 @@ object KeepAlivePolicy {
     /**
      * 判断收到外部「开启无线调试」广播时，若开关本来已是开启状态，是否需要升级为 0→1 软重开。
      *
-     * ① 解决场景：当设备处于状态分裂、端口未就绪或电脑断连卡住时，重复写入 adb_wifi_enabled=1
-     *    被 AOSP 视为无变化而空返回；同时又不能在正常健康连接时无条件断连正在调试的会话。
+     * ① 解决场景：
+     *    - 当设备处于状态分裂、端口未就绪，或无线调试长时间空挂后电脑 TCP 被 NAT/省电静默踢断
+     *      （实测当前无任何已连接客户端，Windows openscreen mDNS 不会主动重连旧端口）时，
+     *      重复写入 adb_wifi_enabled=1 会被 AOSP 视为无变化而空返回；
+     *    - 同时在已有电脑正常连接时，绝不能无条件断连正在调试的会话（除非显式 force_refresh=true）。
      * ② 判断边界：仅当无线调试原本已开启，且满足「显式要求 force_refresh=true」「状态分裂」
-     *    或「当前无有效 TLS 端口」三者之一时执行软重开。
+     *    「当前无有效 TLS 端口」或「实测当前无任何已连接客户端（hasConnectedClient == false）」四者之一时
+     *    执行软重开。
+     * ③ 兜底策略：若反射读取已连接客户端失败（hasConnectedClient == null），不因未知态贸然打断连接。
      */
     fun shouldBounceOnEnableBroadcast(
         wasWirelessEnabled: Boolean,
         forceRefreshExtra: Boolean,
         debuggingManagerActive: Boolean?,
         liveTlsPort: Int,
+        hasConnectedClient: Boolean? = null,
     ): Boolean {
         if (!wasWirelessEnabled) return false
         if (forceRefreshExtra) return true
         if (debuggingManagerActive == false) return true
-        return normalizeTlsPort(liveTlsPort, wirelessEnabled = true) == 0
+        if (normalizeTlsPort(liveTlsPort, wirelessEnabled = true) == 0) return true
+        return hasConnectedClient == false
+    }
+
+    /**
+     * 评估外部「切换无线调试」广播（ACTION_TOGGLE_WIRELESS_ADB）基于实测状态的执行动作。
+     */
+    fun evaluateToggleBroadcast(
+        wirelessSettingEnabled: Boolean,
+        bounceInProgress: Boolean,
+        debuggingManagerActive: Boolean?,
+        liveTlsPort: Int,
+    ): ToggleBroadcastAction {
+        if (bounceInProgress) return ToggleBroadcastAction.DISABLE
+        if (!wirelessSettingEnabled) return ToggleBroadcastAction.ENABLE
+        if (debuggingManagerActive == false) return ToggleBroadcastAction.RECOVER_BY_BOUNCE
+        if (normalizeTlsPort(liveTlsPort, wirelessEnabled = true) == 0) {
+            return ToggleBroadcastAction.RECOVER_BY_BOUNCE
+        }
+        return ToggleBroadcastAction.DISABLE
     }
 
     /**

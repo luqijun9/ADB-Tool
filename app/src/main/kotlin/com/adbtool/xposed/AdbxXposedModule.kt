@@ -908,17 +908,7 @@ class AdbxXposedModule : XposedModule() {
                     recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播关闭无线调试")
                 }
                 AdbxContract.ACTION_TOGGLE_WIRELESS_ADB -> {
-                    val target = !isWirelessAdbEnabled(context)
-                    if (!target) {
-                        cancelPendingWifiBounce(canceledByUser = true)
-                        cancelScreenOffTimer(context, logIfCanceled = false)
-                    }
-                    setWirelessAdbWithBypass(context, enabled = target)
-                    recordEvent(
-                        GuardEvent.ACTION_BROADCAST_EXEC,
-                        source,
-                        if (target) "广播切换：开启无线调试" else "广播切换：关闭无线调试",
-                    )
+                    handleExternalToggleRequest(context, source)
                 }
                 AdbxContract.ACTION_SET_WIRELESS_ADB -> {
                     @Suppress("DEPRECATION")
@@ -1123,10 +1113,11 @@ class AdbxXposedModule : XposedModule() {
 
     /**
      * 处理外部「开启无线调试」广播请求：
-     * - 开关原为关闭：直接开启；
-     * - 开关原已开启：交由 [KeepAlivePolicy.shouldBounceOnEnableBroadcast] 判定，
-     *   仅在显式要求 force_refresh=true、检测到状态分裂、或当前无有效 TLS 端口时才执行 0→1 软重开，
-     *   避免正常健康连接被周期性自动化规则无故打断。
+     * - 正在软重开窗口中：复用当前进行中的 0→350ms→1 流程，避免截断关机间隙；
+     * - 开关原为关闭：先按安全边界补齐同 SSID 漫游 AP 信任，再直接开启；
+     * - 开关原已开启：交由 [KeepAlivePolicy.shouldBounceOnEnableBroadcast] 基于实测状态判定，
+     *   在显式要求 force_refresh=true、检测到状态分裂、当前无有效 TLS 端口、或实测当前无任何已连接客户端时
+     *   执行 0→1 软重开刷新端口与 mDNS；若已有设备正常连接则保持不断连。
      */
     private fun handleExternalEnableRequest(
         ctx: Context,
@@ -1134,25 +1125,55 @@ class AdbxXposedModule : XposedModule() {
         source: String,
         labelPrefix: String,
     ) {
+        if (sBounceInProgress) {
+            sBounceCanceledByUser = false
+            recordEvent(
+                GuardEvent.ACTION_BROADCAST_EXEC,
+                source,
+                "$labelPrefix（正在软重开刷新，已复用当前流程）",
+            )
+            return
+        }
+
         @Suppress("DEPRECATION")
         val forceRefresh = KeepAlivePolicy.parseFlexibleBoolean(
             intent.extras?.get(AdbxContract.EXTRA_FORCE_REFRESH),
         ) == true
         val wasEnabled = isWirelessAdbEnabled(ctx)
-        val dmActive = isAdbDebuggingManagerWifiActive()
-        val livePort = KeepAlivePolicy.normalizeTlsPort(
-            port = queryLiveTlsPortFromAdbService(allowSysPropFallback = false) ?: sStateSnapshot.liveTlsPort,
-            wirelessEnabled = wasEnabled,
-        )
+        val dmActive = if (wasEnabled) isAdbDebuggingManagerWifiActive() else null
+        val livePort = if (wasEnabled) {
+            KeepAlivePolicy.normalizeTlsPort(
+                port = queryLiveTlsPortFromAdbService(allowSysPropFallback = false) ?: sStateSnapshot.liveTlsPort,
+                wirelessEnabled = true,
+            )
+        } else {
+            0
+        }
+        val hasConnectedClient = if (wasEnabled) {
+            queryPairedDevicesFromAdbService()?.any { it.connected }
+        } else {
+            null
+        }
         val shouldBounce = KeepAlivePolicy.shouldBounceOnEnableBroadcast(
             wasWirelessEnabled = wasEnabled,
             forceRefreshExtra = forceRefresh,
             debuggingManagerActive = dmActive,
             liveTlsPort = livePort,
+            hasConnectedClient = hasConnectedClient,
         )
         if (!shouldBounce) {
-            setWirelessAdbWithBypass(ctx, enabled = true)
-            recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, labelPrefix)
+            if (!wasEnabled) {
+                sBounceCanceledByUser = false
+                tryAutoTrustSameSsidIfNeeded(ctx)
+                setWirelessAdbWithBypass(ctx, enabled = true)
+                recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, labelPrefix)
+            } else {
+                recordEvent(
+                    GuardEvent.ACTION_BROADCAST_EXEC,
+                    source,
+                    "$labelPrefix（已开启且有设备连接，保持现有连接）",
+                )
+            }
             return
         }
 
@@ -1171,7 +1192,9 @@ class AdbxXposedModule : XposedModule() {
         val reasonNote = when {
             forceRefresh -> "$labelPrefix（已执行强制软重开刷新端口与 mDNS）"
             dmActive == false -> "$labelPrefix（检测到状态未同步，已软重开恢复）"
-            else -> "$labelPrefix（未检测到有效 TLS 端口，已软重开刷新）"
+            livePort == 0 -> "$labelPrefix（未检测到有效 TLS 端口，已软重开刷新）"
+            hasConnectedClient == false -> "$labelPrefix（当前无已连接设备，已软重开刷新端口与 mDNS）"
+            else -> "$labelPrefix（已软重开刷新端口与 mDNS）"
         }
         executeBounceWirelessAdb(
             ctx = ctx,
@@ -1180,6 +1203,97 @@ class AdbxXposedModule : XposedModule() {
             detail = reasonNote,
             preserveScreenOffTimer = false,
         )
+    }
+
+    /**
+     * 处理外部「切换无线调试」广播请求：
+     * 结合 Settings 开关位、软重开瞬态窗口、AdbDebuggingManager 活跃态与实时 TLS 端口做实测判定，
+     * 避免在假开启或 0→1 软重开窗口内反向误操作。
+     */
+    private fun handleExternalToggleRequest(ctx: Context, source: String) {
+        val settingEnabled = isWirelessAdbEnabled(ctx)
+        val bounceInProgress = sBounceInProgress
+        val dmActive = if (settingEnabled && !bounceInProgress) isAdbDebuggingManagerWifiActive() else null
+        val livePort = if (settingEnabled && !bounceInProgress) {
+            KeepAlivePolicy.normalizeTlsPort(
+                port = queryLiveTlsPortFromAdbService(allowSysPropFallback = false) ?: sStateSnapshot.liveTlsPort,
+                wirelessEnabled = true,
+            )
+        } else {
+            0
+        }
+
+        when (
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = settingEnabled,
+                bounceInProgress = bounceInProgress,
+                debuggingManagerActive = dmActive,
+                liveTlsPort = livePort,
+            )
+        ) {
+            KeepAlivePolicy.ToggleBroadcastAction.ENABLE -> {
+                sBounceCanceledByUser = false
+                tryAutoTrustSameSsidIfNeeded(ctx)
+                setWirelessAdbWithBypass(ctx, enabled = true)
+                recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播切换：开启无线调试")
+            }
+            KeepAlivePolicy.ToggleBroadcastAction.DISABLE -> {
+                cancelPendingWifiBounce(canceledByUser = true)
+                cancelScreenOffTimer(ctx, logIfCanceled = false)
+                setWirelessAdbWithBypass(ctx, enabled = false)
+                recordEvent(GuardEvent.ACTION_BROADCAST_EXEC, source, "广播切换：关闭无线调试")
+            }
+            KeepAlivePolicy.ToggleBroadcastAction.RECOVER_BY_BOUNCE -> {
+                val currSnap = queryCurrentWifiSnapshot(ctx)
+                if (!currSnap.connected) {
+                    // 未连接 Wi-Fi 时无法重启无线调试，直接清理残留的假开启状态
+                    cancelPendingWifiBounce(canceledByUser = true)
+                    cancelScreenOffTimer(ctx, logIfCanceled = false)
+                    setWirelessAdbWithBypass(ctx, enabled = false)
+                    recordEvent(
+                        GuardEvent.ACTION_BROADCAST_EXEC,
+                        source,
+                        "广播切换：未连接 Wi-Fi，已清理假开启状态",
+                    )
+                    return
+                }
+                val prevSsid = sLastWifiSnapshot?.ssid.orEmpty()
+                if (currSnap.bssid.isNotBlank() &&
+                    !ensureBssidSafeForBounce(currSnap, prevSsid, allowFallbackIfUnknown = true)
+                ) {
+                    recordEvent(
+                        GuardEvent.ACTION_BROADCAST_EXEC,
+                        source,
+                        "广播切换：检测到假开启，但当前 AP 未在受信任列表，跳过软重开",
+                    )
+                    return
+                }
+                val reason = if (dmActive == false) {
+                    "广播切换：检测到状态未同步，已软重开恢复"
+                } else {
+                    "广播切换：未检测到有效 TLS 端口，已软重开恢复"
+                }
+                executeBounceWirelessAdb(
+                    ctx = ctx,
+                    eventAction = GuardEvent.ACTION_BROADCAST_EXEC,
+                    caller = source,
+                    detail = reason,
+                    preserveScreenOffTimer = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * 从关闭态开启无线调试（0→1）前，若当前处于同 SSID 漫游后的新 BSSID，提前同步加入系统信任列表，
+     * 防止 AOSP verifyWifiNetwork 弹窗并回滚写 0（进而被本模块防关闭钩子拦截造成假开启分裂态）。
+     */
+    private fun tryAutoTrustSameSsidIfNeeded(ctx: Context) {
+        val currSnap = queryCurrentWifiSnapshot(ctx)
+        val prevSsid = sLastWifiSnapshot?.ssid.orEmpty()
+        if (currSnap.connected && currSnap.bssid.isNotBlank()) {
+            ensureBssidSafeForBounce(currSnap, prevSsid, allowFallbackIfUnknown = true)
+        }
     }
 
     /**

@@ -394,7 +394,7 @@ class KeepAlivePolicyTest {
     }
 
     @Test
-    fun enableBroadcastBouncesOnlyWhenForcedOrUnhealthy() {
+    fun enableBroadcastBouncesOnlyWhenForcedOrUnhealthyOrNoConnectedClient() {
         // 原来关闭状态：只需普通开启，不走软重开
         assertFalse(
             KeepAlivePolicy.shouldBounceOnEnableBroadcast(
@@ -402,24 +402,47 @@ class KeepAlivePolicyTest {
                 forceRefreshExtra = true,
                 debuggingManagerActive = false,
                 liveTlsPort = 0,
+                hasConnectedClient = false,
             ),
         )
-        // 已开启且健康且未要求 force_refresh：保持幂等不打断当前连接
+        // 已开启且健康且已有设备连接（且未要求 force_refresh）：保持幂等不打断当前连接
         assertFalse(
             KeepAlivePolicy.shouldBounceOnEnableBroadcast(
                 wasWirelessEnabled = true,
                 forceRefreshExtra = false,
                 debuggingManagerActive = true,
                 liveTlsPort = 33583,
+                hasConnectedClient = true,
             ),
         )
-        // 显式 force_refresh=true：执行软重开
+        // 已开启且健康，但反射未能获取已连接设备列表（null）：保守不打断
+        assertFalse(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = true,
+                forceRefreshExtra = false,
+                debuggingManagerActive = true,
+                liveTlsPort = 33583,
+                hasConnectedClient = null,
+            ),
+        )
+        // 已开启且有端口，但实测当前无任何已连接设备（如 NAT/休眠静默断连后 mDNS 老化）：自动软重开刷新
+        assertTrue(
+            KeepAlivePolicy.shouldBounceOnEnableBroadcast(
+                wasWirelessEnabled = true,
+                forceRefreshExtra = false,
+                debuggingManagerActive = true,
+                liveTlsPort = 33583,
+                hasConnectedClient = false,
+            ),
+        )
+        // 显式 force_refresh=true（即便已有设备连接）：执行软重开
         assertTrue(
             KeepAlivePolicy.shouldBounceOnEnableBroadcast(
                 wasWirelessEnabled = true,
                 forceRefreshExtra = true,
                 debuggingManagerActive = true,
                 liveTlsPort = 33583,
+                hasConnectedClient = true,
             ),
         )
         // 状态分裂（debuggingManagerActive=false）：自动软重开自愈
@@ -429,6 +452,7 @@ class KeepAlivePolicyTest {
                 forceRefreshExtra = false,
                 debuggingManagerActive = false,
                 liveTlsPort = 33583,
+                hasConnectedClient = true,
             ),
         )
         // 端口缺失（liveTlsPort=0）：自动软重开刷新
@@ -438,6 +462,92 @@ class KeepAlivePolicyTest {
                 forceRefreshExtra = false,
                 debuggingManagerActive = true,
                 liveTlsPort = 0,
+                hasConnectedClient = true,
+            ),
+        )
+    }
+
+    @Test
+    fun toggleBroadcastEvaluatesRealMeasuredState() {
+        // 1. 正在 0→350ms→1 软重开窗口中：即便瞬态 Settings=0，仍按原本开启态处理→取消并关闭
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.DISABLE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = false,
+                bounceInProgress = true,
+                debuggingManagerActive = false,
+                liveTlsPort = 0,
+            ),
+        )
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.DISABLE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = true,
+                bounceInProgress = true,
+                debuggingManagerActive = true,
+                liveTlsPort = 43093,
+            ),
+        )
+
+        // 2. 明确关闭态：正常开启
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.ENABLE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = false,
+                bounceInProgress = false,
+                debuggingManagerActive = false,
+                liveTlsPort = 0,
+            ),
+        )
+
+        // 3. 假开启/状态分裂（Settings=1 但 AdbDebuggingManager 未激活）：软重开恢复而非误关
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.RECOVER_BY_BOUNCE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = true,
+                bounceInProgress = false,
+                debuggingManagerActive = false,
+                liveTlsPort = 43093,
+            ),
+        )
+
+        // 4. 假开启/端口丢失（Settings=1 但无有效 TLS 端口）：软重开恢复而非误关
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.RECOVER_BY_BOUNCE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = true,
+                bounceInProgress = false,
+                debuggingManagerActive = true,
+                liveTlsPort = 0,
+            ),
+        )
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.RECOVER_BY_BOUNCE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = true,
+                bounceInProgress = false,
+                debuggingManagerActive = null,
+                liveTlsPort = 0,
+            ),
+        )
+
+        // 5. 健康运行中（Settings=1 且有有效 TLS 端口，且管理器未报告未激活）：正常关闭
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.DISABLE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = true,
+                bounceInProgress = false,
+                debuggingManagerActive = true,
+                liveTlsPort = 43093,
+            ),
+        )
+        assertEquals(
+            KeepAlivePolicy.ToggleBroadcastAction.DISABLE,
+            KeepAlivePolicy.evaluateToggleBroadcast(
+                wirelessSettingEnabled = true,
+                bounceInProgress = false,
+                debuggingManagerActive = null,
+                liveTlsPort = 43093,
             ),
         )
     }
